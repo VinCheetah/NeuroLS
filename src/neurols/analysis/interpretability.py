@@ -398,9 +398,7 @@ class ModelInspector:
         linear_bias: float | None = None
 
         if self.is_linear and isinstance(self.strategy.policy, LinearScorer):
-            weights = (
-                self.strategy.policy.linear.weight.squeeze(0).detach().cpu().numpy().tolist()
-            )
+            weights = self.strategy.policy.linear.weight.squeeze(0).detach().cpu().numpy().tolist()
             bias = float(self.strategy.policy.linear.bias.item())
             linear_bias = bias
             linear_breakdown = {}
@@ -794,7 +792,9 @@ class RealNKSession:
                 "fitness": curr_fit.cpu().numpy().tolist(),
                 "best_fitness": self.best_fitness.cpu().numpy().tolist(),
                 "action_taken": [chosen if i == agent_idx else -1 for i in range(self.n_agents)],
-                "action_type": ["model" if i == agent_idx else "idle" for i in range(self.n_agents)],
+                "action_type": [
+                    "model" if i == agent_idx else "idle" for i in range(self.n_agents)
+                ],
                 "delta": [delta if i == agent_idx else 0.0 for i in range(self.n_agents)],
             }
         )
@@ -823,7 +823,9 @@ class RealNKSession:
                 "fitness": curr_fit.cpu().numpy().tolist(),
                 "best_fitness": self.best_fitness.cpu().numpy().tolist(),
                 "action_taken": [bit_idx if i == agent_idx else -1 for i in range(self.n_agents)],
-                "action_type": ["manual" if i == agent_idx else "idle" for i in range(self.n_agents)],
+                "action_type": [
+                    "manual" if i == agent_idx else "idle" for i in range(self.n_agents)
+                ],
                 "delta": [delta if i == agent_idx else 0.0 for i in range(self.n_agents)],
             }
         )

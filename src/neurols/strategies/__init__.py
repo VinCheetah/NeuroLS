@@ -9,12 +9,13 @@ from neurols.strategies.classical import (
     TabuSearch,
 )
 from neurols.strategies.neural import (
-    DeepSetsPolicy,
-    EquivariantMLPPolicy,
     FeatureConfig,
     FeatureExtractor,
+    InvariantNNet,
     LinearScorer,
+    MLPPolicy,
     NeuralLocalSearchStrategy,
+    PerActionScorer,
 )
 from neurols.strategies.tuning import HyperparameterTuner, TuningResult, TuningTrial
 
@@ -29,8 +30,9 @@ __all__ = [
     "FeatureConfig",
     "FeatureExtractor",
     "LinearScorer",
-    "EquivariantMLPPolicy",
-    "DeepSetsPolicy",
+    "MLPPolicy",
+    "PerActionScorer",
+    "InvariantNNet",
     "HyperparameterTuner",
     "TuningResult",
     "TuningTrial",

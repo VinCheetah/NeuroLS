@@ -21,12 +21,9 @@ from neurols.strategies.neural.features import (
 )
 from neurols.strategies.neural.policy import (
     BaseNeuralPolicy,
-    DeepSetsPolicy,
-    DenseNeighborhoodPolicy,
     InvariantNNet,
     LinearScorer,
-    PeerInvariantActionScorer,
-    PerActionScorer,
+    MLPPolicy,
 )
 from neurols.types import HyperparameterSpec, MoveResult, MoveSelectionMode, SeedType
 
@@ -50,24 +47,20 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         policy_type: Literal[
             "linear",
             "mlp",
-            "deepsets",
             "invariant_nnet",
             "per_action",
-            "peer_invariant_per_action",
-            "dense",
-            "dense_neighborhood",
-        ] = "linear",
+            "invariant",
+            "deepsets",
+        ] = "mlp",
         eval_mode: EvaluationMode | str = EvaluationMode.PER_ACTION,
         features: str | list[str] | None = None,
         feature_config: FeatureConfig | None = None,
-        ablation_level: Any = None,
         selection_mode: MoveSelectionMode | str = MoveSelectionMode.ARGMAX,
         n_actions: int = 20,
         n_agents: int = 1,
-        hidden_dim: int = 16,
-        hidden_layers: tuple[int, ...] = (16, 16),
+        hidden_layers: tuple[int, ...] = (10, 5),
         remix: bool = True,
-        rescale: bool = False,
+        rescale: bool = True,
         temperature: float = 1.0,
         max_steps: int | None = 500,
         stop_at_local_optimum: bool = False,
@@ -85,6 +78,7 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         self.policy_type = policy_type
         self.n_actions = n_actions
         self.n_agents = n_agents
+        self.hidden_layers = tuple(hidden_layers)
         self.remix = remix
         self.rescale = rescale
 
@@ -108,37 +102,25 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         else:
             num_feats = self.feature_config.get_num_features(self.n_agents)
             if policy_type == "linear":
-                self.policy = LinearScorer(num_feats)
+                self.policy = LinearScorer(num_feats, init_heuristic=True)
             elif policy_type in ("mlp", "per_action"):
-                self.policy = PerActionScorer(
+                self.policy = MLPPolicy(
                     num_features=num_feats,
-                    hidden_layers=hidden_layers,
+                    hidden_layers=self.hidden_layers,
+                    init_heuristic=True,
                 )
-            elif policy_type == "deepsets":
-                self.policy = DeepSetsPolicy(num_feats, hidden_dim=hidden_dim)
-            elif policy_type == "invariant_nnet":
-                layers_size = [num_feats, *hidden_layers, 1]
+            elif policy_type in ("invariant_nnet", "invariant", "deepsets"):
                 self.policy = InvariantNNet(
                     n_actions=self.n_actions,
-                    layers_size=layers_size,
+                    num_features=num_feats,
+                    hidden_layers=self.hidden_layers,
                     remix=self.remix,
                     rescale=self.rescale,
                 )
-            elif policy_type == "peer_invariant_per_action":
-                self.policy = PeerInvariantActionScorer(
-                    num_base_features=1,
-                    n_agents=self.n_agents,
-                    peer_feature_dim=1,
-                    hidden_dim=hidden_dim,
-                )
-            elif policy_type in ("dense", "dense_neighborhood"):
-                self.policy = DenseNeighborhoodPolicy(
-                    n_actions=self.n_actions,
-                    num_features=num_feats,
-                    hidden_dim=hidden_dim,
-                )
             else:
-                raise ValueError(f"Unknown policy_type: {policy_type}")
+                raise ValueError(
+                    f"Unknown policy_type: {policy_type}. Supported: 'mlp', 'invariant_nnet', 'linear'."
+                )
 
         # Internal search state
         self._stagnation_counter: torch.Tensor | None = None
@@ -284,13 +266,17 @@ class NeuralLocalSearchStrategy(BaseStrategy):
             probs = F.softmax(scaled_logits, dim=-1)
 
             if self.state_dependent_deterministic:
-                row_seeds = self._get_row_seeds(states, step)
-                u = (
-                    ((row_seeds.unsqueeze(1) * 1103515245 + 12345) % 2147483647).float()
-                    / 2147483647.0
-                ).clamp(1e-6, 1.0 - 1e-6)
-                multipliers = torch.arange(1, N + 1, device=device).float().unsqueeze(0)
-                u_n = ((u * multipliers) % 1.0).clamp(1e-6, 1.0 - 1e-6)
+                row_seeds = self._get_row_seeds(states, step)  # (B,)
+                action_idx = torch.arange(N, device=device, dtype=torch.int64).unsqueeze(
+                    0
+                )  # (1, N)
+                # Independent 64-bit integer linear hash per candidate action
+                h = (
+                    row_seeds.unsqueeze(1) * 6364136223846793005
+                    + action_idx * 1442695040888963407
+                    + 1
+                )
+                u_n = ((h.abs() % 2147483647).float() / 2147483647.0).clamp(1e-6, 1.0 - 1e-6)
                 gumbel = -torch.log(-torch.log(u_n))
                 chosen = torch.argmax(scaled_logits + gumbel, dim=-1)
             else:

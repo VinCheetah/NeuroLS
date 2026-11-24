@@ -395,6 +395,7 @@ class MultiNKLandscape(BatchedProblem):
             base_seed=self.base_seed,
             device=target,
         )
+        new_multi.landscapes = [ls.to(target) for ls in self.landscapes]
         return new_multi
 
     def sample_initial_states(

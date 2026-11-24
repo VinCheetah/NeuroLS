@@ -201,8 +201,13 @@ def parse_model_spec(spec_str: str, default_name_idx: int = 1) -> ModelSpec:
     parts = [p.strip() for p in spec_str.split(":") if p.strip()]
     if len(parts) == 1:
         token_lower = parts[0].lower()
-        if any(cls_name in token_lower for cls_name in ("hill", "first", "tabu", "simulated", "anneal", "random", "steepest")):
-            return ModelSpec(name=parts[0], model_type="classical", description="Classical baseline")
+        if any(
+            cls_name in token_lower
+            for cls_name in ("hill", "first", "tabu", "simulated", "anneal", "random", "steepest")
+        ):
+            return ModelSpec(
+                name=parts[0], model_type="classical", description="Classical baseline"
+            )
         elif parts[0] in ("per_action", "all_actions"):
             eval_mode = parts[0]
             policy = "mlp" if eval_mode == "per_action" else "invariant_nnet"
@@ -356,11 +361,21 @@ def run(
         "--train-nn/--no-train-nn",
         help="Train the neural strategy with CMA-ES before running rollout",
     ),
-    train_generations: int = typer.Option(15, "--train-generations", "-g", help="CMA-ES generations if training"),
-    train_popsize: int = typer.Option(10, "--train-popsize", "-p", help="CMA-ES population size if training"),
-    train_eval_steps: int = typer.Option(30, "--train-eval-steps", help="Rollout steps per training evaluation"),
-    train_eval_restarts: int = typer.Option(6, "--train-eval-restarts", help="Restarts per training candidate"),
-    train_sigma0: float = typer.Option(0.3, "--train-sigma0", help="CMA-ES initial mutation step size"),
+    train_generations: int = typer.Option(
+        15, "--train-generations", "-g", help="CMA-ES generations if training"
+    ),
+    train_popsize: int = typer.Option(
+        10, "--train-popsize", "-p", help="CMA-ES population size if training"
+    ),
+    train_eval_steps: int = typer.Option(
+        30, "--train-eval-steps", help="Rollout steps per training evaluation"
+    ),
+    train_eval_restarts: int = typer.Option(
+        6, "--train-eval-restarts", help="Restarts per training candidate"
+    ),
+    train_sigma0: float = typer.Option(
+        0.3, "--train-sigma0", help="CMA-ES initial mutation step size"
+    ),
     plot: PlotOption = False,
     output_dir: OutputDirOption = Path("experiments/run"),
     seed: SeedOption = 42,
@@ -406,7 +421,9 @@ def run(
 
     # Optional pre-training for neural strategies
     if train and isinstance(strat_instance, NeuralLocalSearchStrategy) and train_generations > 0:
-        console.print(f"[bold magenta]Pre-training {strat_instance.name} using CMA-ES ({train_generations} gens)...[/bold magenta]")
+        console.print(
+            f"[bold magenta]Pre-training {strat_instance.name} using CMA-ES ({train_generations} gens)...[/bold magenta]"
+        )
         train_problem = NKLandscape(n=n, k=k, seed=seed + 1000)
         optimizer = CMAESOptimizer(
             strategy=strat_instance,
@@ -419,7 +436,9 @@ def run(
             seed=seed,
         )
         res = optimizer.train(n_generations=train_generations)
-        console.print(f"[bold green]✓ Pre-training complete![/bold green] Best fitness: [bold cyan]{res.best_fitness:.4f}[/bold cyan]")
+        console.print(
+            f"[bold green]✓ Pre-training complete![/bold green] Best fitness: [bold cyan]{res.best_fitness:.4f}[/bold cyan]"
+        )
 
     stopping_criteria = StoppingCriteria(
         max_steps=steps,
@@ -462,33 +481,35 @@ def run(
         plot_exploration_dashboard(
             trajectory,
             output_dir / "exploration_dashboard.png",
-            title=f"{strat_instance.name} Rollout Dashboard",
+            title=f"{strat_instance.name} - Exploration summary",
         )
         if agents > 1:
             plot_multiagent_dashboard(
                 trajectory,
                 output_dir / "multiagent_dashboard.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Multi-Agent Dashboard",
+                title=f"{strat_instance.name} - Multi-agent summary",
             )
             plot_multiagent_agent_trajectories(
                 trajectory,
                 output_dir / "multiagent_trajectories.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Agent Trajectories",
+                title=f"{strat_instance.name} - Agent trajectories",
             )
             plot_multiagent_dispersion_heatmap(
                 trajectory,
                 output_dir / "multiagent_dispersion.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Dispersion Heatmap",
+                title=f"{strat_instance.name} - Pairwise distances",
             )
             plot_multiagent_diversity(
                 trajectory,
                 output_dir / "diversity_dynamics.png",
-                title=f"{strat_instance.name} Population Diversity",
+                title=f"{strat_instance.name} - Population diversity",
             )
-        console.print(f"[bold green]✓ Saved rollout plots to:[/bold green] [cyan]{output_dir}[/cyan]")
+        console.print(
+            f"[bold green]✓ Saved rollout plots to:[/bold green] [cyan]{output_dir}[/cyan]"
+        )
 
 
 # ============================================================================
@@ -500,20 +521,18 @@ def run(
 def train(
     mode: EvalModeOption = "per_action",
     policy_type: str = typer.Option(
-        "linear",
+        "mlp",
         "--policy-type",
-        help="Policy architecture (linear, mlp, invariant_nnet, deepsets, peer_invariant, dense)",
+        help="Policy architecture (mlp, invariant_nnet, linear)",
     ),
     features: FeaturesOption = None,
     n: NOption = 32,
     k: KOption = 4,
     generations: NbGenerationsOption = 20,
     popsize: PopulationSizeOption = 10,
-    eval_restarts: int = typer.Option(
-        8, "--eval-restarts", "-r", help="Restarts per evaluation candidate"
-    ),
-    eval_steps: int = typer.Option(40, "--eval-steps", help="Steps per evaluation rollout"),
-    sigma0: float = typer.Option(0.3, "--sigma0", help="Initial mutation step size for CMA-ES"),
+    eval_restarts: EvalRestartsOption = 8,
+    eval_steps: EvalStepsOption = 40,
+    sigma0: Sigma0Option = 0.3,
     agents: NbAgentsOption = 1,
     shared_info: SharedInfoOption = True,
     exp_name: str = typer.Option(
@@ -719,11 +738,19 @@ def benchmark(
         help="Whether multi-agent groups share peer information",
     ),
     train_nn: TrainingOption = True,
-    train_generations: int = typer.Option(15, "--train-generations", "-g", help="CMA-ES training generations"),
+    train_generations: int = typer.Option(
+        15, "--train-generations", "-g", help="CMA-ES training generations"
+    ),
     train_popsize: int = typer.Option(10, "--train-popsize", "-p", help="CMA-ES population size"),
-    train_eval_steps: int = typer.Option(30, "--train-eval-steps", help="Rollout steps per candidate during training"),
-    train_eval_restarts: int = typer.Option(6, "--train-eval-restarts", help="Restarts per candidate during training"),
-    train_sigma0: float = typer.Option(0.3, "--train-sigma0", help="CMA-ES initial mutation step size"),
+    train_eval_steps: int = typer.Option(
+        30, "--train-eval-steps", help="Rollout steps per candidate during training"
+    ),
+    train_eval_restarts: int = typer.Option(
+        6, "--train-eval-restarts", help="Restarts per candidate during training"
+    ),
+    train_sigma0: float = typer.Option(
+        0.3, "--train-sigma0", help="CMA-ES initial mutation step size"
+    ),
     plots: PlotsOption = None,
     plot: PlotOption = True,
     explore_sample: bool = typer.Option(
@@ -749,7 +776,11 @@ def benchmark(
     is_multiagent_sweep = len(agent_counts) > 1
 
     custom_items = (strategies or []) + (models or [])
-    suite_desc = f"{len(custom_items)} custom strategies/models" if custom_items else f"Preset: [yellow]{preset}[/yellow]"
+    suite_desc = (
+        f"{len(custom_items)} custom strategies/models"
+        if custom_items
+        else f"Preset: [yellow]{preset}[/yellow]"
+    )
     console.print(
         Panel.fit(
             f"[bold green]NeuroLS Unified Benchmark[/bold green]\n"
@@ -791,10 +822,16 @@ def benchmark(
                 features=features,
                 description=f"Neural {mode} {policy_type} policy",
             ),
-            ModelSpec(name="HillClimber", model_type="classical", description="Greedy Steepest Ascent"),
-            ModelSpec(name="FirstImprovement", model_type="classical", description="First Improving Move"),
+            ModelSpec(
+                name="HillClimber", model_type="classical", description="Greedy Steepest Ascent"
+            ),
+            ModelSpec(
+                name="FirstImprovement", model_type="classical", description="First Improving Move"
+            ),
             ModelSpec(name="TabuSearch", model_type="classical", description="Tabu Search"),
-            ModelSpec(name="SimulatedAnnealing", model_type="classical", description="Simulated Annealing"),
+            ModelSpec(
+                name="SimulatedAnnealing", model_type="classical", description="Simulated Annealing"
+            ),
         ]
 
     # Instantiate strategies & pre-train neural variants if requested
@@ -809,7 +846,9 @@ def benchmark(
         strat_formatted_name = format_strategy_name(spec_name, primary_agents)
 
         if m_type == "classical":
-            strat = spec.to_strategy(n_actions=n, n_agents=primary_agents, steps=steps or 100, seed=seed)
+            strat = spec.to_strategy(
+                n_actions=n, n_agents=primary_agents, steps=steps or 100, seed=seed
+            )
             strat.name = strat_formatted_name
             strategies.append(strat)
         else:
@@ -843,7 +882,7 @@ def benchmark(
                     seed=seed,
                 )
 
-                if train_nn and train_generations > 0:
+                if train_nn and train_generations > 0 and not is_multiagent_sweep:
                     train_problem = NKLandscape(n=n, k=k, seed=seed + 1000)
                     optimizer = CMAESOptimizer(
                         strategy=n_strat,
@@ -928,6 +967,10 @@ def benchmark(
             test_restarts=restarts,
             stopping_criteria=stopping_criteria,
             train_generations=train_generations if train_nn else 0,
+            train_popsize=train_popsize,
+            train_eval_steps=train_eval_steps,
+            train_eval_restarts=train_eval_restarts,
+            train_sigma0=train_sigma0,
             seed=seed,
         )
 
@@ -942,6 +985,11 @@ def benchmark(
             ma_task = prog_ma.add_task(
                 "[bold cyan]Running Multi-Agent Comparative Sweep...", total=100
             )
+            train_task = prog_ma.add_task(
+                "[bold magenta]CMA-ES Generation Training...",
+                total=train_generations if train_nn else 1,
+                visible=False,
+            )
 
             def ma_cb(desc: str, cur: int, total: int) -> None:
                 prog_ma.update(
@@ -950,8 +998,42 @@ def benchmark(
                     completed=cur,
                     description=f"[bold cyan]Multi-Agent Condition [{cur}/{total}]: {desc}[/bold cyan]",
                 )
+                if train_nn and train_generations > 0:
+                    prog_ma.update(
+                        train_task,
+                        visible=True,
+                        completed=0,
+                        total=train_generations,
+                        description=f"[bold magenta]Training {desc}...[/bold magenta]",
+                    )
 
-            study_result = ma_study.run(output_dir=output_dir, progress_callback=ma_cb)
+            def ma_train_cb(
+                desc: str, cur_gen: int, total_gens: int, rec: GenerationRecord
+            ) -> None:
+                prog_ma.update(
+                    train_task,
+                    visible=True,
+                    total=total_gens,
+                    completed=cur_gen,
+                    description=f"[bold magenta]Training {desc} | Gen {cur_gen}/{total_gens} (Best: [bold green]{rec.best_fitness:.4f}[/bold green])[/bold magenta]",
+                )
+
+            study_result = ma_study.run(
+                output_dir=output_dir,
+                progress_callback=ma_cb,
+                train_callback=ma_train_cb if (train_nn and train_generations > 0) else None,
+            )
+
+        # Print training achievements if neural models were trained
+        if train_nn and train_generations > 0 and study_result.training_histories:
+            console.print("\n[bold green]✓ Multi-Agent Specific Training Complete:[/bold green]")
+            for h_key, h_list in study_result.training_histories.items():
+                if h_list:
+                    best_f = max(h.get("best_fitness", 0.0) for h in h_list)
+                    console.print(
+                        f"  • Condition [cyan]{h_key}[/cyan]: Best Team Fitness = [bold green]{best_f:.4f}[/bold green] ([dim]{len(h_list)} gens[/dim])"
+                    )
+            console.print("")
 
         # Leaderboard Table
         table = Table(title="Multi-Agent Study Leaderboard", border_style="green")
@@ -1063,31 +1145,31 @@ def benchmark(
             plot_convergence_curves(
                 result.trajectories,
                 output_dir / "convergence_comparison.png",
-                title=f"Convergence: NK(N={n}, K={k})",
+                title=f"Convergence - NK(N={n}, K={k})",
             )
         if "step_trajectories" in selected:
             plot_step_trajectories(
                 result.trajectories,
                 output_dir / "step_trajectories.png",
-                title=f"Step Trajectories: NK(N={n}, K={k})",
+                title=f"Step trajectories - NK(N={n}, K={k})",
             )
         if "boxplots" in selected:
             plot_final_fitness_boxplots(
                 result.trajectories,
                 output_dir / "boxplot_comparison.png",
-                title=f"Fitness Distribution: NK(N={n}, K={k})",
+                title=f"Fitness distribution - NK(N={n}, K={k})",
             )
         if "dashboard" in selected:
             plot_benchmark_dashboard(
                 result.trajectories,
                 output_dir / "benchmark_dashboard.png",
-                title=f"Benchmark Dashboard: NK(N={n}, K={k})",
+                title=f"Benchmark summary - NK(N={n}, K={k})",
             )
         if "diversity" in selected or primary_agents > 1:
             plot_multiagent_diversity(
                 result.trajectories,
                 output_dir / "diversity_dynamics.png",
-                title=f"Group Diversity: NK(N={n}, K={k})",
+                title=f"Group diversity - NK(N={n}, K={k})",
             )
         if primary_agents > 1 and result.summary_table:
             best_strat_name = result.summary_table[0]["strategy"]
@@ -1097,7 +1179,7 @@ def benchmark(
                     best_traj,
                     output_dir / "multiagent_dashboard.png",
                     n_agents=primary_agents,
-                    title=f"{best_strat_name} Multi-Agent Dashboard",
+                    title=f"{best_strat_name} - Multi-agent summary",
                 )
         if training_histories and "training" in selected:
             if len(training_histories) == 1:
@@ -1140,53 +1222,53 @@ def benchmark(
             plot_exploration_dashboard(
                 trace,
                 strat_explore_dir / "exploration_dashboard.png",
-                title=f"{strat.name} Diagnostic Dashboard",
+                title=f"{strat.name} - Exploration summary",
             )
             plot_search_trajectory_2d(
                 s_matrix,
                 c_fit,
                 strat_explore_dir / "search_trajectory_2d.png",
-                title=f"{strat.name} 2D Trajectory Path",
+                title=f"{strat.name} - 2D trajectory",
             )
             plot_bitstring_evolution(
                 s_matrix,
                 m_arr,
                 strat_explore_dir / "bitstring_evolution.png",
-                title=f"{strat.name} Bitstring Dynamics",
+                title=f"{strat.name} - Bitstring evolution",
             )
             plot_action_ranks(
                 r_arr,
                 strat_explore_dir / "action_ranks.png",
-                title=f"{strat.name} Action Ranks Selection",
+                title=f"{strat.name} - Action ranks",
             )
             plot_move_deltas(
                 d_arr,
                 strat_explore_dir / "move_deltas.png",
-                title=f"{strat.name} Step Deltas",
+                title=f"{strat.name} - Step deltas",
             )
             plot_fitness_evolution(
                 trace,
                 strat_explore_dir / "fitness_evolution.png",
-                title=f"{strat.name} Fitness Progression",
+                title=f"{strat.name} - Fitness evolution",
             )
             if primary_agents > 1:
                 plot_multiagent_dashboard(
                     trace,
                     strat_explore_dir / "multiagent_dashboard.png",
                     n_agents=primary_agents,
-                    title=f"{strat.name} Multi-Agent Dashboard",
+                    title=f"{strat.name} - Multi-agent summary",
                 )
                 plot_multiagent_agent_trajectories(
                     trace,
                     strat_explore_dir / "multiagent_trajectories.png",
                     n_agents=primary_agents,
-                    title=f"{strat.name} Agent Trajectories",
+                    title=f"{strat.name} - Agent trajectories",
                 )
                 plot_multiagent_dispersion_heatmap(
                     trace,
                     strat_explore_dir / "multiagent_dispersion.png",
                     n_agents=primary_agents,
-                    title=f"{strat.name} Dispersion Heatmap",
+                    title=f"{strat.name} - Pairwise distances",
                 )
 
         console.print(
@@ -1395,7 +1477,7 @@ def explore(
                 traj_trace,
                 output_dir / "exploration_dashboard.png",
                 method=reduction,
-                title=f"{strat_instance.name} Deep Dive Dashboard",
+                title=f"{strat_instance.name} - Exploration summary",
             )
         if "trajectory_2d" in selected_plots:
             plot_search_trajectory_2d(
@@ -1403,56 +1485,56 @@ def explore(
                 curr_fit,
                 output_dir / "search_trajectory_2d.png",
                 method=reduction,
-                title=f"{strat_instance.name} Trajectory Path",
+                title=f"{strat_instance.name} - 2D trajectory",
             )
         if "bitstring_evolution" in selected_plots:
             plot_bitstring_evolution(
                 states,
                 chosen_moves,
                 output_dir / "bitstring_evolution.png",
-                title=f"{strat_instance.name} Bitstring Dynamics",
+                title=f"{strat_instance.name} - Bitstring evolution",
             )
         if "action_ranks" in selected_plots:
             plot_action_ranks(
                 ranks,
                 output_dir / "action_ranks.png",
-                title=f"{strat_instance.name} Action Rank Selection",
+                title=f"{strat_instance.name} - Action ranks",
             )
         if "fitness_evolution" in selected_plots:
             plot_fitness_evolution(
                 traj_trace,
                 output_dir / "fitness_evolution.png",
-                title=f"{strat_instance.name} Fitness Progression",
+                title=f"{strat_instance.name} - Fitness evolution",
             )
         if "move_deltas" in selected_plots:
             plot_move_deltas(
                 deltas,
                 output_dir / "move_deltas.png",
-                title=f"{strat_instance.name} Step Deltas",
+                title=f"{strat_instance.name} - Step deltas",
             )
         if agents > 1:
             plot_multiagent_dashboard(
                 traj_trace,
                 output_dir / "multiagent_dashboard.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Multi-Agent Dashboard",
+                title=f"{strat_instance.name} - Multi-agent summary",
             )
             plot_multiagent_agent_trajectories(
                 traj_trace,
                 output_dir / "multiagent_trajectories.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Agent Trajectories",
+                title=f"{strat_instance.name} - Agent trajectories",
             )
             plot_multiagent_dispersion_heatmap(
                 traj_trace,
                 output_dir / "multiagent_dispersion.png",
                 n_agents=agents,
-                title=f"{strat_instance.name} Dispersion Heatmap",
+                title=f"{strat_instance.name} - Pairwise distances",
             )
             plot_multiagent_diversity(
                 traj_trace,
                 output_dir / "diversity_dynamics.png",
-                title=f"{strat_instance.name} Population Diversity",
+                title=f"{strat_instance.name} - Population diversity",
             )
 
         # Save machine-readable JSON summary
@@ -1724,8 +1806,12 @@ def interpret_cmd(
         "-m",
         help="Path or name of trained model checkpoint (e.g. 'benchmark_trained/Neural_linear_M1')",
     ),
-    port: int = typer.Option(8501, "--port", "-p", help="Port for the interactive Streamlit dashboard"),
-    browser: bool = typer.Option(True, "--browser/--no-browser", help="Automatically open in browser"),
+    port: int = typer.Option(
+        8501, "--port", "-p", help="Port for the interactive Streamlit dashboard"
+    ),
+    browser: bool = typer.Option(
+        True, "--browser/--no-browser", help="Automatically open in browser"
+    ),
     cli: bool = typer.Option(
         False, "--cli", help="Run non-interactive terminal diagnostic report instead of Web GUI"
     ),
@@ -1750,7 +1836,9 @@ def interpret_cmd(
         if not target_model:
             saved = list_saved_models()
             if saved:
-                target_model = str(saved[0].file_path or f"{saved[0].experiment_name}:{saved[0].model_name}")
+                target_model = str(
+                    saved[0].file_path or f"{saved[0].experiment_name}:{saved[0].model_name}"
+                )
             else:
                 target_model = "CUSTOM:linear:@action_basic:12"
 
@@ -1780,7 +1868,9 @@ def interpret_cmd(
         t_feats.add_column("Formula / Meaning", style="white")
 
         for info in inspector.feature_infos:
-            t_feats.add_row(info.name, info.category, f"[{info.min_val}, {info.max_val}]", info.formula)
+            t_feats.add_row(
+                info.name, info.category, f"[{info.min_val}, {info.max_val}]", info.formula
+            )
         console.print(t_feats)
         console.print()
 
@@ -1794,7 +1884,9 @@ def interpret_cmd(
         )
 
         if eval_res.linear_breakdown is not None:
-            t_lin = Table(title="Linear Feature Breakdown (Contribution = w_i * x_i)", border_style="green")
+            t_lin = Table(
+                title="Linear Feature Breakdown (Contribution = w_i * x_i)", border_style="green"
+            )
             t_lin.add_column("Feature", style="bold yellow")
             t_lin.add_column("Value x_i", style="white")
             t_lin.add_column("Contribution", style="cyan")
@@ -1806,10 +1898,14 @@ def interpret_cmd(
             console.print()
 
         # Sensitivities
-        t_sens = Table(title="Autograd Feature Saliencies |d(Score)/d(Feature)|", border_style="magenta")
+        t_sens = Table(
+            title="Autograd Feature Saliencies |d(Score)/d(Feature)|", border_style="magenta"
+        )
         t_sens.add_column("Feature", style="bold yellow")
         t_sens.add_column("Sensitivity", style="cyan")
-        for k_name, v in sorted(eval_res.feature_sensitivities.items(), key=lambda x: x[1], reverse=True):
+        for k_name, v in sorted(
+            eval_res.feature_sensitivities.items(), key=lambda x: x[1], reverse=True
+        ):
             t_sens.add_row(k_name, f"{v:.4f}")
         console.print(t_sens)
         console.print()
@@ -1820,7 +1916,9 @@ def interpret_cmd(
         console.print(f"[bold cyan]Sensitivity Curve on '{primary_feat}':[/bold cyan]")
         console.print(f"  - Score Range: [{curve.min_score:+.4f}, {curve.max_score:+.4f}]")
         console.print(f"  - Local Gradient dS/dX: {curve.local_gradient:+.4f}")
-        console.print(f"  - Zero Crossings (Thresholds): {curve.zero_crossings if curve.zero_crossings else 'None'}")
+        console.print(
+            f"  - Zero Crossings (Thresholds): {curve.zero_crossings if curve.zero_crossings else 'None'}"
+        )
         console.print()
 
         # 4. Real NK Landscape Step Evaluation
@@ -1830,7 +1928,9 @@ def interpret_cmd(
         console.print(f"[bold cyan]Real NK Landscape (N={n}, K={k}, Seed={seed}):[/bold cyan]")
         console.print(f"  - Current Bitstring: {''.join(str(b) for b in agent0['current_state'])}")
         console.print(f"  - Current Fitness: {agent0['current_fitness']:.4f}")
-        console.print(f"  - Model's Chosen Move: Bit {agent0['chosen_action']} (Delta: {agent0['chosen_delta']:+.4f})")
+        console.print(
+            f"  - Model's Chosen Move: Bit {agent0['chosen_action']} (Delta: {agent0['chosen_delta']:+.4f})"
+        )
         console.print()
         return
 

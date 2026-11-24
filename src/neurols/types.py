@@ -218,7 +218,7 @@ class ProblemProtocol(Protocol[StateType, MoveType]):
 
     def sample_initial_states(
         self,
-        batch_size: int,
+        batch_shape: tuple[int, ...] | int,
         generator: torch.Generator | None = None,
     ) -> StateType:
         """Sample random starting states for local search trajectories."""

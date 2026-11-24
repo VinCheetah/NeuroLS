@@ -1,19 +1,14 @@
 """Neural network policy architectures and action scorers for Local Search.
 
-This module unifies all neural scoring models into two clear operational paradigms:
-1. Per-Action Scorers (Local Evaluation):
-   - LinearScorer: Interpretable linear combination of features for an action.
-   - PerActionScorer: Deep MLP evaluating an action independently, using
-     permutation-invariant multi-agent features (such as sorted peer distance deltas).
-2. All-Actions Scorers (Full-Neighborhood Joint Evaluation):
-   - InvariantNNet: DeepSets-style permutation-equivariant network using InvariantModule
-     (mixing individual action features and neighborhood averages at every layer).
-   - EquivariantMLPPolicy: Independent move MLP without inter-move mixing.
-   - DeepSetsPolicy: Encoder-Pool-Decoder architecture.
-
-Core Building Blocks:
-   - Net: Multi-layer perceptron with Tanh activations.
-   - InvariantModule: Meta-module implementing permutation-equivariant linear layers.
+Provides two clean, streamlined architectures:
+1. MLPPolicy (Classical Multi-Layer Perceptron):
+   Scores each candidate action independently based on its feature vector.
+   Configurable hidden layer sizes, default (10, 5).
+   Supports linear scoring when hidden_layers=() or via LinearScorer.
+2. InvariantNNet (Permutation-Equivariant DeepSets Network):
+   Scores all candidate moves jointly using permutation-equivariant linear layers
+   (InvariantModule) that combine individual action signals with global neighborhood context.
+   Configurable hidden layer sizes, default (10, 5).
 """
 
 from __future__ import annotations
@@ -64,16 +59,8 @@ class BaseNeuralPolicy(nn.Module, ABC):
         return sum(p.numel() for p in self.parameters())
 
 
-# ============================================================================
-# Core Building Blocks
-# ============================================================================
-
-
 class Net(nn.Module):
-    """Standard Multi-Layer Perceptron with Tanh activations.
-
-    Used as the feed-forward backbone for scoring individual actions.
-    """
+    """Standard Multi-Layer Perceptron with Tanh activations."""
 
     def __init__(self, layers_size: list[int] | tuple[int, ...]) -> None:
         super().__init__()
@@ -98,20 +85,21 @@ class Net(nn.Module):
 
 def InvariantModule(
     module_class: type[nn.Module],
-    n_elements: int,
+    n_elements: int | None = None,
     remix: bool = True,
-    rescale: bool = False,
+    rescale: bool = True,
 ) -> type[nn.Module]:
     """Higher-order meta-module that wraps a PyTorch module to mix elements across dimension 1.
 
     For input tensor of shape (batch, N, features):
     - Computes individual branch: ind_module(x)
     - Computes mean branch: mean_module(mean(x, dim=1, keepdim=True))
-    - Combines them:
+    - Combines them equivariantly:
         if rescale: (N / (N + 1)) * ind + (1 / (N + 1)) * mean
         else: ind + mean
 
-    This satisfies exact permutation equivariance over the N elements (DeepSets).
+    Satisfies exact permutation equivariance over the N neighborhood elements (DeepSets).
+    Uses dynamic dimension N so the model generalizes across arbitrary neighborhood sizes.
     """
 
     class _InvariantModuleClass(nn.Module):
@@ -131,7 +119,8 @@ def InvariantModule(
                 mean_out = self._mean_module(*red_inputs)
 
                 if self._rescale:
-                    return (self._n * ind_out / (self._n + 1)) + (mean_out / (self._n + 1))
+                    n = inputs[0].shape[1] if inputs and inputs[0].dim() > 1 else (self._n or 1)
+                    return (n * ind_out / (n + 1)) + (mean_out / (n + 1))
                 else:
                     return ind_out + mean_out
             else:
@@ -146,11 +135,6 @@ def InvariantModule(
     return _InvariantModuleClass
 
 
-# ============================================================================
-# Paradigm 1: Per-Action Scorers (Local Evaluation)
-# ============================================================================
-
-
 class LinearScorer(BaseNeuralPolicy):
     """Interpretable linear policy scoring candidate moves.
 
@@ -159,14 +143,20 @@ class LinearScorer(BaseNeuralPolicy):
     Directly inspectable to analyze learned heuristic rules.
     """
 
-    def __init__(self, num_features: int) -> None:
+    def __init__(self, num_features: int, init_heuristic: bool = True) -> None:
         super().__init__()
         self.num_features = num_features
         self.linear = nn.Linear(num_features, 1, bias=True)
+        if init_heuristic:
+            self.init_heuristic_weights()
+
+    def init_heuristic_weights(self) -> None:
+        """Initialize with greedy steepest-ascent behavior: positive weight on delta."""
         with torch.no_grad():
             nn.init.zeros_(self.linear.weight)
             self.linear.weight[0, 0] = 5.0
-            nn.init.zeros_(self.linear.bias)
+            if self.linear.bias is not None:
+                nn.init.zeros_(self.linear.bias)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return self.linear(features.float()).squeeze(-1)
@@ -176,25 +166,27 @@ class LinearScorer(BaseNeuralPolicy):
         weights = self.linear.weight.squeeze(0).detach().cpu().numpy()
         return {name: float(w) for name, w in zip(feature_names, weights, strict=False)}
 
+    def reset_parameters(self) -> None:
+        self.linear.reset_parameters()
 
-class PerActionScorer(BaseNeuralPolicy):
-    """Scores each candidate action individually with an MLP.
 
-    Given a tensor of shape (B, N, action_features), applies an MLP to each
-    candidate action independently: score(b, j) = MLP(features(b, j)).
-    Action-level multi-agent features (such as delta distance to peers) must be
-    made permutation-invariant before being passed to this scorer (e.g. by sorting).
+class MLPPolicy(BaseNeuralPolicy):
+    """Classical Multi-Layer Perceptron policy scoring candidate actions.
+
+    Evaluates each candidate action independently: score(b, j) = MLP(features(b, j)).
+    Configurable hidden layer sizes, default (10, 5).
     """
 
     def __init__(
         self,
         num_features: int,
-        hidden_layers: list[int] | tuple[int, ...] = (16, 16),
+        hidden_layers: list[int] | tuple[int, ...] = (10, 5),
         init_heuristic: bool = True,
     ) -> None:
         super().__init__()
         self.num_features = num_features
-        layers_size = [num_features, *hidden_layers, 1]
+        self.hidden_layers = tuple(hidden_layers)
+        layers_size = [num_features, *self.hidden_layers, 1]
         self.net = Net(layers_size)
         if init_heuristic:
             self.init_heuristic_weights()
@@ -207,17 +199,17 @@ class PerActionScorer(BaseNeuralPolicy):
                     layer.weight.data.zero_()
                     if layer.bias is not None:
                         layer.bias.data.zero_()
-            # Feature 0 (delta_fitness) forward propagation path
-            first = self.net.layers[0]
-            if isinstance(first, nn.Linear):
-                first.weight.data[:, 0] = 1.0
-            for layer in self.net.layers[1:-1]:
-                if isinstance(layer, nn.Linear):
-                    dim = min(layer.in_features, layer.out_features)
-                    layer.weight.data[:dim, :dim] = torch.eye(dim)
-            last = self.net.layers[-1]
-            if isinstance(last, nn.Linear):
-                last.weight.data.fill_(1.0 / max(last.in_features, 1))
+            if len(self.net.layers) > 0:
+                first = self.net.layers[0]
+                if isinstance(first, nn.Linear):
+                    first.weight.data[:, 0] = 1.0
+                for layer in self.net.layers[1:-1]:
+                    if isinstance(layer, nn.Linear):
+                        dim = min(layer.in_features, layer.out_features)
+                        layer.weight.data[:dim, :dim] = torch.eye(dim)
+                last = self.net.layers[-1]
+                if isinstance(last, nn.Linear):
+                    last.weight.data.fill_(1.0 / max(last.in_features, 1))
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return self.net(features.float()).squeeze(-1)
@@ -226,106 +218,36 @@ class PerActionScorer(BaseNeuralPolicy):
         self.net.reset_parameters()
 
 
-class PeerInvariantActionScorer(BaseNeuralPolicy):
-    """Scores candidate actions using an InvariantModule / DeepSets layer over peer features.
-
-    For each candidate action j in {0, ..., N-1}:
-    - Action features are partitioned into:
-        1. Base action features (e.g. delta fitness, ranked delta, current bit)
-        2. Peer features (e.g. distance changes +/-1 to each of the M - 1 peers)
-    - The M - 1 peer tokens are passed through an InvariantModule (mixing individual
-      peer deltas and the group mean delta) and pooled.
-    - The pooled group context is merged with the base action features to produce
-      the final score for action j.
-
-    Guarantees strict permutation-invariance over the peers in the group!
-    When M=1 (solo agent), peer processing is skipped and scoring relies purely on base features.
-    """
-
-    def __init__(
-        self,
-        num_base_features: int = 1,
-        n_agents: int = 1,
-        peer_feature_dim: int = 1,
-        hidden_dim: int = 16,
-    ) -> None:
-        super().__init__()
-        self.num_base_features = num_base_features
-        self.n_agents = n_agents
-        self.n_peers = max(n_agents - 1, 0)
-        self.peer_feature_dim = peer_feature_dim
-        self.hidden_dim = hidden_dim
-
-        if self.n_peers > 0:
-            InvLinear = InvariantModule(
-                nn.Linear, n_elements=self.n_peers, remix=True, rescale=True
-            )
-            self.peer_layer = InvLinear(peer_feature_dim, hidden_dim)
-            self.peer_act = nn.Tanh()
-            head_in_dim = num_base_features + hidden_dim
-        else:
-            self.peer_layer = None
-            self.peer_act = None
-            head_in_dim = num_base_features
-
-        self.head = nn.Sequential(
-            nn.Linear(head_in_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, 1),
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        B, N, F = features.shape
-
-        if self.n_peers > 0 and F >= self.num_base_features + self.n_peers:
-            base_feats = features[:, :, : self.num_base_features]
-            peer_feats = features[
-                :, :, self.num_base_features : self.num_base_features + self.n_peers
-            ]
-            peer_tokens = peer_feats.reshape(B * N, self.n_peers, 1)
-            h_peers = self.peer_act(self.peer_layer(peer_tokens))
-            pooled_peers = h_peers.mean(dim=1).view(B, N, self.hidden_dim)
-            combined = torch.cat([base_feats, pooled_peers], dim=-1)
-            scores = self.head(combined).squeeze(-1)
-        else:
-            base_feats = features[:, :, : self.num_base_features]
-            scores = self.head(base_feats).squeeze(-1)
-
-        return scores
-
-    def reset_parameters(self) -> None:
-        if self.peer_layer is not None and hasattr(self.peer_layer, "reset_parameters"):
-            self.peer_layer.reset_parameters()
-        for layer in self.head:
-            if hasattr(layer, "reset_parameters"):
-                layer.reset_parameters()
-
-
-# ============================================================================
-# Paradigm 2: All-Actions Scorers (Full-Neighborhood Joint Evaluation)
-# ============================================================================
+# Alias for backward compatibility
+PerActionScorer = MLPPolicy
 
 
 class InvariantNNet(BaseNeuralPolicy):
-    """Permutation-equivariant neural network over all candidate actions.
+    """Permutation-equivariant DeepSets neural network over all candidate actions.
 
-    Chains multiple InvariantModule layers with Tanh activations, operating on
-    tensors of shape (batch, N, dimInput) and outputting action scores of shape
-    (batch, N). Permuting input actions permutes output scores identically.
+    Chains InvariantModule layers with Tanh activations, operating on
+    tensors of shape (batch, N, num_features) and outputting action scores of shape (batch, N).
+    Permuting candidate actions permutes output scores identically.
+    Configurable hidden layer sizes, default (10, 5).
     """
 
     def __init__(
         self,
-        n_actions: int,
-        layers_size: list[int] | tuple[int, ...],
+        n_actions: int = 20,
+        num_features: int = 1,
+        hidden_layers: list[int] | tuple[int, ...] = (10, 5),
         remix: bool = True,
-        rescale: bool = False,
+        rescale: bool = True,
+        layers_size: list[int] | tuple[int, ...] | None = None,
     ) -> None:
         super().__init__()
         self.n_actions = n_actions
         self.remix = remix
         self.rescale = rescale
-        self.layers_size = list(layers_size)
+        if layers_size is not None:
+            self.layers_size = list(layers_size)
+        else:
+            self.layers_size = [num_features, *hidden_layers, 1]
 
         InvariantLinear = InvariantModule(nn.Linear, self.n_actions, self.remix, self.rescale)
         layers: list[nn.Module] = []
@@ -345,90 +267,3 @@ class InvariantNNet(BaseNeuralPolicy):
         for layer in self.layers:
             if hasattr(layer, "reset_parameters"):
                 layer.reset_parameters()
-
-
-class EquivariantMLPPolicy(BaseNeuralPolicy):
-    """Permutation-equivariant MLP applied independently to each candidate move.
-
-    z_j = MLP(f_j).
-    """
-
-    def __init__(self, num_features: int, hidden_dim: int = 16) -> None:
-        super().__init__()
-        self.num_features = num_features
-        self.hidden_dim = hidden_dim
-
-        self.net = nn.Sequential(
-            nn.Linear(num_features, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, 1),
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        return self.net(features.float()).squeeze(-1)
-
-
-class DeepSetsPolicy(BaseNeuralPolicy):
-    """DeepSets-style permutation-equivariant policy with global neighborhood pooling.
-
-    h_j = enc(f_j), g = mean_j(h_j), z_j = dec([h_j, g]).
-    """
-
-    def __init__(self, num_features: int, hidden_dim: int = 16) -> None:
-        super().__init__()
-        self.num_features = num_features
-        self.hidden_dim = hidden_dim
-
-        self.encoder = nn.Sequential(
-            nn.Linear(num_features, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
-
-        self.decoder = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, 1),
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        B, N, _ = features.shape
-        h = self.encoder(features.float())
-        g = h.mean(dim=1, keepdim=True).expand(B, N, self.hidden_dim)
-        combined = torch.cat([h, g], dim=-1)
-        return self.decoder(combined).squeeze(-1)
-
-
-class DenseNeighborhoodPolicy(BaseNeuralPolicy):
-    """Dense all-actions joint neighborhood policy.
-
-    Flattens all N actions' features into a single vector of size N * num_features,
-    evaluates the entire neighborhood simultaneously through an MLP, and directly
-    outputs logits for all N actions in a single forward pass.
-    """
-
-    def __init__(
-        self,
-        n_actions: int,
-        num_features: int,
-        hidden_dim: int = 32,
-    ) -> None:
-        super().__init__()
-        self.n_actions = n_actions
-        self.num_features = num_features
-        in_dim = n_actions * num_features
-
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Tanh(),
-            nn.Linear(hidden_dim, n_actions),
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        B, N, F = features.shape
-        flat = features.float().reshape(B, N * F)
-        return self.net(flat)

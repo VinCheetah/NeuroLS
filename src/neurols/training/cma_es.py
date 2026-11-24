@@ -50,6 +50,11 @@ class CMAESOptimizer(BaseOptimizer):
         self.seed = seed
         self.use_common_random_numbers = use_common_random_numbers
 
+        # Ensure strategy n_agents matches group_config
+        if self.strategy.n_agents != self.group_config.n_agents:
+            self.strategy.n_agents = self.group_config.n_agents
+            self.strategy.extractor.n_agents = self.group_config.n_agents
+
         # Initial parameter vector from policy
         self.x0 = self.strategy.get_weights_vector()
         self.dimension = len(self.x0)
@@ -72,17 +77,30 @@ class CMAESOptimizer(BaseOptimizer):
         self.best_weights: np.ndarray = self.x0.copy()
         self.total_evaluations = 0
 
-        # Fixed starting states if using Common Random Numbers (CRN)
-        self._fixed_init_states: torch.Tensor | None = None
-        if self.use_common_random_numbers:
-            B = self.eval_restarts * self.group_config.n_agents
-            g = torch.Generator(device=self.device)
-            if seed is not None:
-                g.manual_seed(seed)
-            self._fixed_init_states = self.problem.sample_initial_states((B,), generator=g)
+    def _sample_generation_states(self) -> torch.Tensor | None:
+        """Sample common random initial states for the current generation.
 
-    def evaluate_candidate(self, candidate_weights: np.ndarray, seed: int | None = None) -> float:
+        Reduces candidate evaluation variance within the generation while rotating
+        states across generations to prevent catastrophic overfitting to fixed initial states.
+        """
+        if not self.use_common_random_numbers:
+            return None
+        B = self.eval_restarts * self.group_config.n_agents
+        g = torch.Generator(device=self.device)
+        if self.seed is not None:
+            g.manual_seed(self.seed + self.generation * 1000)
+        return self.problem.sample_initial_states((B,), generator=g)
+
+    def evaluate_candidate(
+        self,
+        candidate_weights: np.ndarray,
+        initial_states: torch.Tensor | None = None,
+        seed: int | None = None,
+    ) -> float:
         """Evaluate a single candidate parameter vector on benchmark landscape.
+
+        For multi-agent groups, scores the team's best achieved fitness per restart,
+        aligning neuroevolution directly with cooperative collective search performance.
 
         Returns:
             Scalar objective score (average best fitness across restarts).
@@ -97,12 +115,23 @@ class CMAESOptimizer(BaseOptimizer):
             device=self.device,
         )
 
-        init_s = self._fixed_init_states if self.use_common_random_numbers else None
+        init_s = (
+            initial_states
+            if initial_states is not None
+            else (self._sample_generation_states() if self.use_common_random_numbers else None)
+        )
         traj = runner.run(
             n_restarts=self.eval_restarts,
             initial_states=init_s,
             seed=seed,
         )
+
+        if self.group_config.n_agents > 1:
+            # Cooperative team objective: average across restarts of the best fitness found within each team
+            M = self.group_config.n_agents
+            best_grouped = traj.best_fitness.view(-1, M)
+            team_bests = best_grouped.max(dim=-1).values
+            return float(team_bests.mean().item())
         return traj.average_best_fitness
 
     def step(self) -> GenerationRecord:
@@ -111,9 +140,12 @@ class CMAESOptimizer(BaseOptimizer):
         candidates = self.es.ask()  # List of candidate vectors
         scores: list[float] = []
 
+        # Common initial states shared across all candidates in this generation
+        gen_states = self._sample_generation_states()
+
         # Evaluate candidate population
         for cand in candidates:
-            score = self.evaluate_candidate(cand)
+            score = self.evaluate_candidate(cand, initial_states=gen_states)
             scores.append(score)
             self.total_evaluations += 1
 

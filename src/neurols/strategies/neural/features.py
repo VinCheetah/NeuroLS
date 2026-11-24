@@ -744,18 +744,30 @@ class FeatureExtractor:
                 if feat == "peer_deltas":
                     if is_multi and cached_peer_deltas is not None:
                         feature_tensors.append(cached_peer_deltas)
+                    else:
+                        feature_tensors.append(
+                            torch.zeros((B, N, dim), device=device, dtype=torch.float32)
+                        )
                 elif feat == "net_peer_delta":
                     if is_multi and cached_net_peer_delta is not None:
                         feature_tensors.append(cached_net_peer_delta)
+                    else:
+                        feature_tensors.append(
+                            torch.zeros((B, N, 1), device=device, dtype=torch.float32)
+                        )
 
             elif feat == "group_mean_locus":
                 if is_multi and group_metrics is not None:
                     # group_barycentre: (B, N) -> (B, N, 1)
                     feature_tensors.append(group_metrics.group_barycentre.unsqueeze(-1))
+                else:
+                    feature_tensors.append(states.float().unsqueeze(-1))
 
             elif feat == "peers_mean_locus":
                 if is_multi and group_metrics is not None:
                     feature_tensors.append(group_metrics.others_barycentre.unsqueeze(-1))
+                else:
+                    feature_tensors.append(states.float().unsqueeze(-1))
 
             elif feat == "best_locus":
                 if is_multi and group_metrics is not None:
@@ -782,6 +794,10 @@ class FeatureExtractor:
                         .expand(B, N, 1)
                         .float()
                     )
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, 1), device=device, dtype=torch.float32)
+                    )
 
             elif feat == "dist_others_barycentre":
                 if is_multi and group_metrics is not None:
@@ -790,6 +806,10 @@ class FeatureExtractor:
                         .unsqueeze(-1)
                         .expand(B, N, 1)
                         .float()
+                    )
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, 1), device=device, dtype=torch.float32)
                     )
 
             elif feat == "peer_distances":
@@ -800,6 +820,10 @@ class FeatureExtractor:
                         .expand(B, N, M - 1)
                         .float()
                     )
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, dim), device=device, dtype=torch.float32)
+                    )
 
             elif feat == "delta_mean_score":
                 if is_multi and group_metrics is not None:
@@ -809,11 +833,19 @@ class FeatureExtractor:
                         .expand(B, N, 1)
                         .float()
                     )
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, 1), device=device, dtype=torch.float32)
+                    )
 
             elif feat == "peer_scores":
                 if is_multi and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ordered_peer_scores.unsqueeze(1).expand(B, N, M - 1).float()
+                    )
+                else:
+                    feature_tensors.append(
+                        current_fitness.unsqueeze(1).unsqueeze(-1).expand(B, N, dim).float()
                     )
 
             elif feat == "peer_delta_scores":
@@ -823,11 +855,19 @@ class FeatureExtractor:
                         .expand(B, N, M - 1)
                         .float()
                     )
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, dim), device=device, dtype=torch.float32)
+                    )
 
             elif feat == "normalized_rank":
                 if is_multi and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ranks.unsqueeze(1).unsqueeze(-1).expand(B, N, 1).float()
+                    )
+                else:
+                    feature_tensors.append(
+                        torch.full((B, N, 1), 0.5, device=device, dtype=torch.float32)
                     )
 
             # 3. Contextual features: broadcast to shape (B, N, 1)

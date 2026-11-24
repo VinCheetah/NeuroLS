@@ -197,7 +197,9 @@ if model_ref == "CUSTOM":
         value="@action_basic,best_locus,dist_others_barycentre,normalized_rank",
         help="Ex: 'delta,ranked_delta', '@action_basic', '@all'",
     )
-    custom_n = st.sidebar.number_input("Nombre d'actions (N) :", min_value=4, max_value=128, value=12)
+    custom_n = st.sidebar.number_input(
+        "Nombre d'actions (N) :", min_value=4, max_value=128, value=12
+    )
     model_ref = f"CUSTOM:{custom_policy}:{custom_features}:{custom_n}"
 
 # Multi-Agent Configuration
@@ -263,17 +265,22 @@ with st.sidebar.expander("ℹ️ Spécifications du Réseau", expanded=False):
     st.markdown(f"**Nombre d'Entrées (F) :** `{len(inspector.feature_names)}`")
     if inspector.manifest:
         st.markdown(f"**Meilleure Fitness Entraînée :** `{inspector.manifest.best_fitness:.4f}`")
-        st.markdown(f"**Générations :** `{inspector.manifest.metrics.get('total_generations', 'N/A')}`")
+        st.markdown(
+            f"**Générations :** `{inspector.manifest.metrics.get('total_generations', 'N/A')}`"
+        )
 
 
 # ============================================================================
 # Main Header
 # ============================================================================
 
-st.markdown('<div class="main-title">🧠 NeuroLS • Studio d\'Interprétabilité & Raisonnement</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="main-title">🧠 NeuroLS • Studio d\'Interprétabilité & Raisonnement</div>',
+    unsafe_allow_html=True,
+)
 st.markdown(
     '<div class="sub-title">Inspectez et contrôlez chaque entrée du réseau, analysez les courbes de sensibilité '
-    'et testez la politique en conditions réelles sur un paysage NK interactif.</div>',
+    "et testez la politique en conditions réelles sur un paysage NK interactif.</div>",
     unsafe_allow_html=True,
 )
 
@@ -282,11 +289,13 @@ st.markdown(
 # Main Tabs
 # ============================================================================
 
-tab_control, tab_curves, tab_real_nk = st.tabs([
-    "🎛️ Contrôle des Entrées & Décision",
-    "📈 Analyse de Sensibilité & Courbe Per-Action",
-    "🌐 Test en Conditions Réelles (NK)",
-])
+tab_control, tab_curves, tab_real_nk = st.tabs(
+    [
+        "🎛️ Contrôle des Entrées & Décision",
+        "📈 Analyse de Sensibilité & Courbe Per-Action",
+        "🌐 Test en Conditions Réelles (NK)",
+    ]
+)
 
 
 # ============================================================================
@@ -372,7 +381,9 @@ with tab_control:
                 with fc2:
                     st.write("")  # Spacing alignment
                     st.write("")
-                    if st.button("🎲", key=f"rnd_{f_name}", help=f"Tirer une valeur aléatoire pour {f_name}"):
+                    if st.button(
+                        "🎲", key=f"rnd_{f_name}", help=f"Tirer une valeur aléatoire pour {f_name}"
+                    ):
                         st.session_state.features_dict[f_name] = sample_feature_value(f_name)
                         st.rerun()
 
@@ -392,7 +403,9 @@ with tab_control:
         # Big Metric Display
         score_val = eval_result.score
         score_class = "score-badge-pos" if eval_result.is_positive else "score-badge-neg"
-        verdict = "FAVORISÉE (CANDIDATE AU CHOIX)" if eval_result.is_positive else "DÉFAVORISÉE / REJETÉE"
+        verdict = (
+            "FAVORISÉE (CANDIDATE AU CHOIX)" if eval_result.is_positive else "DÉFAVORISÉE / REJETÉE"
+        )
 
         st.markdown(
             f"""
@@ -411,7 +424,9 @@ with tab_control:
         # Linear Breakdown Waterfall if Linear
         if eval_result.linear_breakdown is not None:
             st.markdown("##### 🔍 Décomposition Linéaire des Contributions")
-            st.caption("Chaque composante contribue exactement par : Contribution = Poids w_i × Valeur x_i.")
+            st.caption(
+                "Chaque composante contribue exactement par : Contribution = Poids w_i × Valeur x_i."
+            )
 
             items = list(eval_result.linear_breakdown.items())
             if eval_result.linear_bias is not None:
@@ -434,16 +449,18 @@ with tab_control:
             fig_linear.update_layout(
                 margin=dict(l=10, r=10, t=10, b=10),
                 height=260,
-                xaxis_title="Contribution au Score (Logit)",
+                xaxis_title="Contribution au score",
                 yaxis=dict(autorange="reversed"),
             )
             st.plotly_chart(fig_linear, use_container_width=True)
 
-        # Autograd Sensitivity Saliency Bar Chart
-        st.markdown("##### ⚡ Sensibilité Locale du Réseau (Gradient Absolu)")
-        st.caption("Mesure de l'impact instantané de chaque entrée : |d(Score) / d(Feature)|.")
+        # Gradient sensitivity bar chart
+        st.markdown("##### Sensibilité des entrées (|gradient|)")
+        st.caption("Impact local de chaque entrée sur le score calculé.")
 
-        sens_items = sorted(eval_result.feature_sensitivities.items(), key=lambda x: x[1], reverse=True)
+        sens_items = sorted(
+            eval_result.feature_sensitivities.items(), key=lambda x: x[1], reverse=True
+        )
         s_names = [it[0] for it in sens_items]
         s_vals = [it[1] for it in sens_items]
 
@@ -460,7 +477,7 @@ with tab_control:
         fig_sens.update_layout(
             margin=dict(l=10, r=10, t=10, b=10),
             height=260,
-            xaxis_title="Sensibilité |d(Score)/d(Feature)|",
+            xaxis_title="Sensibilité (|gradient|)",
             yaxis=dict(autorange="reversed"),
         )
         st.plotly_chart(fig_sens, use_container_width=True)
@@ -642,11 +659,13 @@ with tab_curves:
                     y=[surf_res.current_point[1]],
                     mode="markers",
                     name="Point Actuel",
-                    marker=dict(color="yellow", size=10, symbol="cross", line=dict(color="black", width=2)),
+                    marker=dict(
+                        color="yellow", size=10, symbol="cross", line=dict(color="black", width=2)
+                    ),
                 )
             )
             fig_surface.update_layout(
-                title=f"Carte de Score 2D : S({feat_x}, {feat_y})",
+                title=f"Surface de score : {feat_x} et {feat_y}",
                 xaxis_title=feat_x,
                 yaxis_title=feat_y,
                 height=450,
@@ -715,7 +734,9 @@ with tab_real_nk:
     with st_c1:
         st.metric("Étape (Step)", f"{nk_session.step_count}")
     with st_c2:
-        st.metric("Fitness Actuelle f(x)", f"{cur_fit:.4f}", delta=f"{chosen_delta:+.4f} (si choix)")
+        st.metric(
+            "Fitness Actuelle f(x)", f"{cur_fit:.4f}", delta=f"{chosen_delta:+.4f} (si choix)"
+        )
     with st_c3:
         st.metric("Meilleure Fitness f_best", f"{best_fit:.4f}")
     with st_c4:
@@ -728,7 +749,9 @@ with tab_real_nk:
     st.markdown("##### 🧬 Coordonnées Réelles de l'Agent (Bitstring)")
     bitstring = agent_data["current_state"]
     bits_html = "".join(
-        f'<span class="bit-badge-1">{b}</span>' if b == 1 else f'<span class="bit-badge-0">{b}</span>'
+        f'<span class="bit-badge-1">{b}</span>'
+        if b == 1
+        else f'<span class="bit-badge-0">{b}</span>'
         for b in bitstring
     )
     st.markdown(f'<div style="margin-bottom: 0.8rem;">{bits_html}</div>', unsafe_allow_html=True)
@@ -751,7 +774,9 @@ with tab_real_nk:
             key="sel_manual_bit",
             label_visibility="collapsed",
         )
-        if st.button(f"👆 Appliquer Déplacement Manuel (Bit {manual_bit})", use_container_width=True):
+        if st.button(
+            f"👆 Appliquer Déplacement Manuel (Bit {manual_bit})", use_container_width=True
+        ):
             nk_session.step_manual(manual_bit, active_agent)
             st.rerun()
 
@@ -766,7 +791,11 @@ with tab_real_nk:
                 st.rerun()
 
     with act_c4:
-        if st.button("📋 Copier vers Sliders (Tab 1)", use_container_width=True, help="Transfère les features exactes de l'action choisie dans les contrôles du Tab 1"):
+        if st.button(
+            "📋 Copier vers Sliders (Tab 1)",
+            use_container_width=True,
+            help="Transfère les features exactes de l'action choisie dans les contrôles du Tab 1",
+        ):
             extracted = agent_data["candidate_actions"][chosen_action]["features"]
             st.session_state.features_dict.update(extracted)
             st.success("✓ Features de l'action transférées dans le Tab 1 !")
@@ -784,7 +813,10 @@ with tab_real_nk:
     is_impr = [ca["is_improving"] for ca in cand_actions]
 
     # Bar chart of candidate actions
-    bar_colors = ["#10B981" if bit == chosen_action else ("#60A5FA" if d > 0 else "#F87171") for bit, d in zip(bits, deltas, strict=False)]
+    bar_colors = [
+        "#10B981" if bit == chosen_action else ("#60A5FA" if d > 0 else "#F87171")
+        for bit, d in zip(bits, deltas, strict=False)
+    ]
 
     fig_actions = go.Figure()
     fig_actions.add_trace(
@@ -798,9 +830,9 @@ with tab_real_nk:
         )
     )
     fig_actions.update_layout(
-        title=f"Distribution des Scores (Logits) pour les {nk_n} Voisins (Vert = Choix du Réseau)",
-        xaxis_title="Action Candidate (1-Bit Flip)",
-        yaxis_title="Score / Logit Calculé",
+        title=f"Scores des {nk_n} voisins (vert = coup choisi)",
+        xaxis_title="Action candidate (bit inversé)",
+        yaxis_title="Score (logit)",
         template="plotly_white",
         height=350,
         margin=dict(l=30, r=30, t=40, b=30),
@@ -808,7 +840,7 @@ with tab_real_nk:
     st.plotly_chart(fig_actions, use_container_width=True)
 
     # Trajectory Plot
-    st.markdown("#### 📈 Historique de la Trajectoire de Recherche")
+    st.markdown("#### Historique de la trajectoire")
     history = nk_session.trajectory_history
     steps = [h["step"] for h in history]
 
@@ -816,16 +848,32 @@ with tab_real_nk:
     if n_agents == 1:
         fits = [h["fitness"][0] for h in history]
         best_fits = [h["best_fitness"][0] for h in history]
-        fig_traj.add_trace(go.Scatter(x=steps, y=fits, mode="lines+markers", name="Fitness f(x)", line=dict(color="#2563EB", width=2)))
-        fig_traj.add_trace(go.Scatter(x=steps, y=best_fits, mode="lines", name="Meilleure Historique", line=dict(color="#10B981", width=2, dash="dash")))
+        fig_traj.add_trace(
+            go.Scatter(
+                x=steps,
+                y=fits,
+                mode="lines+markers",
+                name="Fitness f(x)",
+                line=dict(color="#2563EB", width=2),
+            )
+        )
+        fig_traj.add_trace(
+            go.Scatter(
+                x=steps,
+                y=best_fits,
+                mode="lines",
+                name="Meilleure fitness",
+                line=dict(color="#10B981", width=2, dash="dash"),
+            )
+        )
     else:
         for a in range(n_agents):
             a_fits = [h["fitness"][a] for h in history]
             fig_traj.add_trace(go.Scatter(x=steps, y=a_fits, mode="lines", name=f"Agent {a}"))
 
     fig_traj.update_layout(
-        title="Évolution de la Fitness au Fil des Déplacements",
-        xaxis_title="Étape (Step)",
+        title="Évolution de la fitness",
+        xaxis_title="Étape",
         yaxis_title="Fitness f(x)",
         template="plotly_white",
         height=320,

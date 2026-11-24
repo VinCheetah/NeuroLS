@@ -173,7 +173,8 @@ def save_model_checkpoint(
         "strategy_type": "neural",
         "policy_type": strategy.policy_type,
         "eval_mode": strategy.eval_mode.value,
-        "features": strategy.feature_config.feature_names,
+        "features": list(strategy.feature_config.features),
+        "hidden_layers": getattr(strategy, "hidden_layers", (10, 5)),
         "selection_mode": strategy.selection_mode.value,
         "n_actions": strategy.n_actions,
         "n_agents": strategy.n_agents,
@@ -300,12 +301,29 @@ def load_model_checkpoint(
     n_actions = override_n_actions or strat_cfg.get("n_actions", manifest.n)
     n_agents = override_n_agents or strat_cfg.get("n_agents", 1)
 
-    policy_type = strat_cfg.get("policy_type", "linear")
+    policy_type = strat_cfg.get("policy_type", "mlp")
     eval_mode = strat_cfg.get("eval_mode", "per_action")
-    features = strat_cfg.get("features")
+    raw_feats = strat_cfg.get("features")
+    hidden_layers = tuple(strat_cfg.get("hidden_layers", (10, 5)))
+
+    # Clean any expanded feature channel names back to canonical names
+    if isinstance(raw_feats, list):
+        clean_feats: list[str] = []
+        for feat_name in raw_feats:
+            canonical = feat_name
+            for prefix in ("peer_deltas", "peer_distances", "peer_scores", "peer_delta_scores"):
+                if feat_name.startswith(f"{prefix}_"):
+                    canonical = prefix
+                    break
+            if canonical not in clean_feats:
+                clean_feats.append(canonical)
+        features = clean_feats
+    else:
+        features = raw_feats
+
     selection_mode = strat_cfg.get("selection_mode", "argmax")
     remix = strat_cfg.get("remix", True)
-    rescale = strat_cfg.get("rescale", False)
+    rescale = strat_cfg.get("rescale", True)
     temperature = strat_cfg.get("temperature", 1.0)
 
     strategy = NeuralLocalSearchStrategy(
@@ -314,6 +332,7 @@ def load_model_checkpoint(
         features=features,
         n_actions=n_actions,
         n_agents=n_agents,
+        hidden_layers=hidden_layers,
         remix=remix,
         rescale=rescale,
         temperature=temperature,

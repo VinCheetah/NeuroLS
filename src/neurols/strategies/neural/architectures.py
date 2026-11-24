@@ -1,18 +1,18 @@
-"""Architectures and scorers re-export module for backward compatibility.
+"""Architectures and scorers module for NeuroLS.
 
-All architectures, meta-modules, and scorers are unified in `neurols.strategies.neural.policy`.
+Provides the two core neural architectures:
+- MLPPolicy (classical feedforward network with default hidden layers (10, 5))
+- InvariantNNet (clean DeepSets permutation-equivariant network with default hidden layers (10, 5))
+Along with LinearScorer for direct interpretability.
 """
 
 from neurols.strategies.neural.policy import (
     BaseNeuralPolicy,
-    DeepSetsPolicy,
-    DenseNeighborhoodPolicy,
-    EquivariantMLPPolicy,
     InvariantModule,
     InvariantNNet,
     LinearScorer,
+    MLPPolicy,
     Net,
-    PeerInvariantActionScorer,
     PerActionScorer,
 )
 
@@ -21,10 +21,7 @@ __all__ = [
     "Net",
     "InvariantModule",
     "InvariantNNet",
-    "PerActionScorer",
-    "PeerInvariantActionScorer",
     "LinearScorer",
-    "EquivariantMLPPolicy",
-    "DeepSetsPolicy",
-    "DenseNeighborhoodPolicy",
+    "MLPPolicy",
+    "PerActionScorer",
 ]

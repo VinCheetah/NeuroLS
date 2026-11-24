@@ -130,7 +130,7 @@ PopulationSizeOption = Annotated[
         "--population-size",
         "--popsize",
         "-p",
-        help="Number of agents per population (1 for a single agent).",
+        help="CMA-ES population size (number of candidate policies evaluated per generation).",
         min=1,
     ),
 ]

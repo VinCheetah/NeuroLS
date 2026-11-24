@@ -10,7 +10,7 @@ from neurols.strategies.classical import RandomWalk
 from neurols.strategies.neural.architectures import (
     InvariantModule,
     InvariantNNet,
-    PeerInvariantActionScorer,
+    MLPPolicy,
     PerActionScorer,
 )
 from neurols.strategies.neural.features import (
@@ -106,34 +106,14 @@ def test_action_peer_deltas_invariance() -> None:
     assert (n_zeros == 0).all()
 
 
-
-
-def test_peer_invariant_action_scorer_invariance() -> None:
-    # 2 batch, 5 actions, base_features=3, 4 peers (n_agents=5)
-    B, N, F_base, n_agents = 2, 5, 3, 5
-    n_peers = n_agents - 1
-    scorer = PeerInvariantActionScorer(
-        num_base_features=F_base,
-        n_agents=n_agents,
-        peer_feature_dim=1,
-        hidden_dim=16,
-    )
-
-    x_base = torch.randn(B, N, F_base)
-    # Peer features: (B, N, n_peers)
-    x_peers = torch.randn(B, N, n_peers)
-    features = torch.cat([x_base, x_peers], dim=-1)
-
-    scores = scorer(features)
+def test_mlp_policy_default_architecture() -> None:
+    # 2 batch, 5 actions, 3 features
+    B, N, F = 2, 5, 3
+    mlp = MLPPolicy(num_features=F)  # Default (10, 5)
+    x = torch.randn(B, N, F)
+    scores = mlp(x)
     assert scores.shape == (B, N)
-
-    # Permuting peer order must yield identical action scores!
-    perm = torch.tensor([3, 0, 2, 1])
-    x_peers_perm = x_peers[:, :, perm]
-    features_perm = torch.cat([x_base, x_peers_perm], dim=-1)
-    scores_perm = scorer(features_perm)
-
-    torch.testing.assert_close(scores, scores_perm, atol=1e-5, rtol=1e-5)
+    assert mlp.hidden_layers == (10, 5)
 
 
 def test_stopping_criteria_combination() -> None:
@@ -169,9 +149,9 @@ def test_multi_agent_study_run(tmp_path) -> None:
             model_type="classical",
         ),
         ModelSpec(
-            name="Test_PeerInv",
+            name="Test_MLP",
             model_type="neural",
-            policy_type="peer_invariant_per_action",
+            policy_type="mlp",
             features="@action_basic,peer_deltas",
         ),
     ]

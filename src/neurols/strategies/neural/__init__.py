@@ -9,13 +9,11 @@ from neurols.strategies.neural.features import (
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.strategies.neural.policy import (
     BaseNeuralPolicy,
-    DeepSetsPolicy,
-    EquivariantMLPPolicy,
     InvariantModule,
     InvariantNNet,
     LinearScorer,
+    MLPPolicy,
     Net,
-    PeerInvariantActionScorer,
     PerActionScorer,
 )
 
@@ -30,11 +28,9 @@ __all__ = [
     # Policies & Scorers
     "BaseNeuralPolicy",
     "LinearScorer",
+    "MLPPolicy",
     "PerActionScorer",
-    "PeerInvariantActionScorer",
     "InvariantNNet",
-    "EquivariantMLPPolicy",
-    "DeepSetsPolicy",
     # Building blocks
     "Net",
     "InvariantModule",

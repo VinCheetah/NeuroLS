@@ -152,13 +152,6 @@ class BatchedRunner:
             best_fit = float(best_fitness.max().item())
             mean_fit = float(current_fitness.mean().item())
 
-            # Check stagnation
-            if best_fit > prev_best_overall + 1e-6:
-                stagnation_steps = 0
-                prev_best_overall = best_fit
-            else:
-                stagnation_steps += 1
-
             # Check combined stopping criteria
             should_stop, stop_reason = self.stopping_criteria.check(
                 step=step,
@@ -203,10 +196,11 @@ class BatchedRunner:
             if move_res.stop_mask is not None:
                 active_mask &= ~move_res.stop_mask
 
-            # Compute neighbor rank of chosen moves
+            # Compute neighbor rank of chosen moves (set -1 for inactive / invalid moves)
             valid_idx = chosen_moves.clamp(min=0, max=N - 1).unsqueeze(1)
             chosen_deltas = deltas.gather(1, valid_idx).squeeze(1)
             action_ranks = (deltas > chosen_deltas.unsqueeze(1)).sum(dim=1)
+            action_ranks = torch.where((chosen_moves >= 0) & active_mask, action_ranks, -1)
 
             # Keep pre-move states snapshot if record_states is enabled
             pre_move_states = states.clone() if self.record_states else None
@@ -240,6 +234,16 @@ class BatchedRunner:
             best_fit = float(best_fitness.max().item())
             mean_fit_history.append(mean_fit)
             best_fit_history.append(best_fit)
+
+            # Stagnation tracking: reset if batch best improved or if any active agent improved
+            any_active_improved = (
+                (delta_fit > 1e-6)[active_mask].any().item() if active_mask.any() else False
+            )
+            if any_active_improved or best_fit > prev_best_overall + 1e-6:
+                stagnation_steps = 0
+                prev_best_overall = max(prev_best_overall, best_fit)
+            else:
+                stagnation_steps += 1
 
             if self.record_history:
                 step_records.append(

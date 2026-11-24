@@ -222,23 +222,23 @@ def test_evaluation_modes_rollout() -> None:
     traj_pa = runner_pa.run(n_restarts=2, seed=1)
     assert traj_pa.steps_taken.max().item() > 0
 
-    # 2. All-Actions Mode (Dense policy evaluating entire neighborhood at once)
-    strat_all_actions_dense = NeuralLocalSearchStrategy(
-        eval_mode="all_actions",
-        policy_type="dense",
+    # 2. Linear Policy Mode
+    strat_linear = NeuralLocalSearchStrategy(
+        eval_mode="per_action",
+        policy_type="linear",
         features="@action_basic,best_locus",
         n_actions=8,
         n_agents=2,
         max_steps=5,
     )
-    runner_dense = BatchedRunner(
+    runner_linear = BatchedRunner(
         problem=problem,
-        strategy=strat_all_actions_dense,
+        strategy=strat_linear,
         group_config=group_cfg,
         stopping_criteria=StoppingCriteria(max_steps=5),
     )
-    traj_dense = runner_dense.run(n_restarts=2, seed=2)
-    assert traj_dense.steps_taken.max().item() > 0
+    traj_linear = runner_linear.run(n_restarts=2, seed=2)
+    assert traj_linear.steps_taken.max().item() > 0
 
     # 3. All-Actions Mode (InvariantNNet permutation-equivariant)
     strat_all_actions_inv = NeuralLocalSearchStrategy(
@@ -294,7 +294,7 @@ def test_cli_multiple_models_benchmark(tmp_path) -> None:
             "--model",
             "name=Net_Peers,mode=per_action,policy=mlp,features=@action_basic,peer_deltas",
             "--model",
-            "name=Net_Joint,mode=all_actions,policy=dense,features=@action_basic",
+            "name=Net_Joint,mode=all_actions,policy=invariant_nnet,features=@action_basic",
         ],
     )
     assert res.exit_code == 0
@@ -339,9 +339,9 @@ def test_all_actions_permutation_invariance() -> None:
     from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 
     n = 8
-    # Dense policy flattens the neighborhood, so without delta sorting it would be permutation-sensitive
+    # InvariantNNet processes neighborhood with shared layers and permutation-equivariant pooling
     strategy = NeuralLocalSearchStrategy(
-        policy_type="dense",
+        policy_type="invariant_nnet",
         eval_mode=EvaluationMode.ALL_ACTIONS,
         features="@action_basic",
         n_actions=n,

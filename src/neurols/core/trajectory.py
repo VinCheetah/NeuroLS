@@ -67,15 +67,31 @@ class Trajectory:
         """Average of each agent's best-so-far fitness."""
         return float(self.best_fitness.mean().item())
 
+    def get_n_agents(self) -> int:
+        """Return number of agents per group recorded in trajectory metadata."""
+        return int(self.metadata.get("n_agents", 1))
+
     def get_states_matrix(self, agent_idx: int = 0) -> np.ndarray:
         """Extract sequence of states visited by an agent as a 2D array of shape (T, N)."""
-        states_list = [self.initial_states[agent_idx].detach().cpu().numpy()]
-        for rec in self.step_history:
-            if rec.states is not None:
-                states_list.append(rec.states[agent_idx].detach().cpu().numpy())
-        if len(states_list) == 1:
+        states_list = [
+            rec.states[agent_idx].detach().cpu().numpy()
+            for rec in self.step_history
+            if rec.states is not None
+        ]
+        if states_list:
             states_list.append(self.final_states[agent_idx].detach().cpu().numpy())
+        else:
+            states_list = [
+                self.initial_states[agent_idx].detach().cpu().numpy(),
+                self.final_states[agent_idx].detach().cpu().numpy(),
+            ]
         return np.vstack(states_list)
+
+    def get_all_agents_states_matrix(self, n_agents: int | None = None) -> np.ndarray:
+        """Extract visited states for all agents in group 0 as shape (M, T, N)."""
+        m = n_agents if n_agents is not None else self.get_n_agents()
+        m = max(1, min(m, self.batch_size))
+        return np.stack([self.get_states_matrix(agent_idx=i) for i in range(m)], axis=0)
 
     def get_action_ranks(self, agent_idx: int = 0) -> np.ndarray:
         """Extract action rank of chosen move at each step for an agent."""

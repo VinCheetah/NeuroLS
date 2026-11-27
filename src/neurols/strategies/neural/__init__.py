@@ -1,37 +1,43 @@
-"""Neural Local Search strategies, architectures, and feature pipelines."""
+"""Neural Local Search strategies, policies, and feature pipelines."""
 
 from neurols.strategies.neural.features import (
+    FEATURE_GROUPS,
+    FEATURE_REGISTRY,
     FeatureConfig,
     FeatureExtractor,
     compute_action_peer_deltas,
     compute_normalized_ranks,
+    resolve_feature_names,
 )
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.strategies.neural.policy import (
+    POLICY_REGISTRY,
     BaseNeuralPolicy,
     InvariantModule,
     InvariantNNet,
     LinearScorer,
     MLPPolicy,
     Net,
-    PerActionScorer,
+    PolicySpec,
+    create_policy,
 )
 
 __all__ = [
-    # Feature extraction
+    "FEATURE_GROUPS",
+    "FEATURE_REGISTRY",
     "FeatureConfig",
     "FeatureExtractor",
     "compute_action_peer_deltas",
     "compute_normalized_ranks",
-    # Main strategy
+    "resolve_feature_names",
     "NeuralLocalSearchStrategy",
-    # Policies & Scorers
+    "POLICY_REGISTRY",
+    "PolicySpec",
+    "create_policy",
     "BaseNeuralPolicy",
     "LinearScorer",
     "MLPPolicy",
-    "PerActionScorer",
     "InvariantNNet",
-    # Building blocks
     "Net",
     "InvariantModule",
 ]

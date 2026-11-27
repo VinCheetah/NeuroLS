@@ -19,7 +19,7 @@ class BaseStrategy(ABC):
     """Abstract base class for all Local Search strategies.
 
     Subclasses implement specific move selection heuristics, ranging from classical
-    hill climbing and metaheuristics (Tabu, SA) to neural policies.
+    hill climbing and metaheuristics (Tabu Search) to neural policies.
 
     Determinism Contract:
     - If `is_deterministic` is True: Strategy is strictly deterministic.
@@ -64,7 +64,7 @@ class BaseStrategy(ABC):
         """Whether this strategy actively uses group context/metrics in decision making.
 
         Classical single-agent heuristics (HillClimber, FirstImprovement, TabuSearch,
-        SimulatedAnnealing, RandomWalk) ignore group context and return False.
+        RandomWalk) ignore group context and return False.
         Strategies returning False behave identically regardless of information sharing flags.
         """
         return False

@@ -1,7 +1,6 @@
 """Neural Local Search Strategy.
 
-Integrates neural policy networks with feature extraction and local search loops,
-supporting both individual per-action scoring and joint all-actions permutation-equivariant evaluation.
+Integrates neural policy networks with feature extraction and local search loops.
 """
 
 from __future__ import annotations
@@ -14,154 +13,75 @@ import torch.nn.functional as F
 
 from neurols.core.group import GroupContext, GroupMetrics
 from neurols.strategies.base import BaseStrategy
-from neurols.strategies.neural.features import (
-    EvaluationMode,
-    FeatureConfig,
-    FeatureExtractor,
-)
-from neurols.strategies.neural.policy import (
-    BaseNeuralPolicy,
-    InvariantNNet,
-    LinearScorer,
-    MLPPolicy,
-)
-from neurols.types import HyperparameterSpec, MoveResult, MoveSelectionMode, SeedType
+from neurols.strategies.neural.features import FeatureConfig, FeatureExtractor
+from neurols.strategies.neural.policy import BaseNeuralPolicy, create_policy
+from neurols.types import HyperparameterSpec, MoveResult, SeedType
 
 
 class NeuralLocalSearchStrategy(BaseStrategy):
-    """Local Search strategy driven by a neural network policy.
-
-    Supports:
-    - Individual Action Scoring (eval_mode='per_action'): scores each candidate action
-      independently using its action-level features and group context, then chooses a move.
-    - All-Actions Evaluation (eval_mode='all_actions'): processes all N actions
-      simultaneously, either via permutation-equivariant DeepSets architectures
-      (InvariantNNet, DeepSetsPolicy) or full-neighborhood dense networks (DenseNeighborhoodPolicy).
-    - Modular Feature Specification: specify exact feature channels or group keywords
-      ('@action_basic', '@scores', '@distances', '@group', '@all').
-    """
+    """Local Search strategy driven by a neural network policy with deterministic argmax selection."""
 
     def __init__(
         self,
         policy: BaseNeuralPolicy | None = None,
-        policy_type: Literal[
-            "linear",
-            "mlp",
-            "invariant_nnet",
-            "per_action",
-            "invariant",
-            "deepsets",
-        ] = "mlp",
-        eval_mode: EvaluationMode | str = EvaluationMode.PER_ACTION,
+        policy_type: Literal["linear", "mlp", "invariant"] = "mlp",
         features: str | list[str] | None = None,
         feature_config: FeatureConfig | None = None,
-        selection_mode: MoveSelectionMode | str = MoveSelectionMode.ARGMAX,
-        n_actions: int = 20,
         n_agents: int = 1,
         hidden_layers: tuple[int, ...] = (10, 5),
         remix: bool = True,
         rescale: bool = True,
-        temperature: float = 1.0,
         max_steps: int | None = 500,
-        stop_at_local_optimum: bool = False,
         state_dependent_deterministic: bool = False,
+        stop_at_local_optimum: bool = False,
         seed: SeedType = None,
         name: str | None = None,
     ) -> None:
-        self.eval_mode = EvaluationMode(eval_mode)
-        strategy_name = name or f"Neural_{self.eval_mode.value}_{policy_type}"
+        self.policy_type = policy_type.strip().lower()
         super().__init__(
-            name=strategy_name,
+            name=name or f"Neural_{self.policy_type}",
             state_dependent_deterministic=state_dependent_deterministic,
             seed=seed,
         )
-        self.policy_type = policy_type
-        self.n_actions = n_actions
         self.n_agents = n_agents
         self.hidden_layers = tuple(hidden_layers)
         self.remix = remix
         self.rescale = rescale
 
-        if feature_config is not None:
-            self.feature_config = feature_config
-        else:
-            self.feature_config = FeatureConfig.from_specs(
-                spec=features,
-                mode=self.eval_mode,
-            )
-
+        self.feature_config = (
+            feature_config if feature_config is not None else FeatureConfig.from_specs(features)
+        )
         self.extractor = FeatureExtractor(self.feature_config, n_agents=self.n_agents)
-        self.selection_mode = MoveSelectionMode(selection_mode)
-        self.temperature = max(1e-4, temperature)
         self.max_steps = max_steps
         self.stop_at_local_optimum = stop_at_local_optimum
 
-        # Construct policy if not passed explicitly
         if policy is not None:
             self.policy = policy
         else:
             num_feats = self.feature_config.get_num_features(self.n_agents)
-            if policy_type == "linear":
-                self.policy = LinearScorer(num_feats, init_heuristic=True)
-            elif policy_type in ("mlp", "per_action"):
-                self.policy = MLPPolicy(
-                    num_features=num_feats,
-                    hidden_layers=self.hidden_layers,
-                    init_heuristic=True,
-                )
-            elif policy_type in ("invariant_nnet", "invariant", "deepsets"):
-                self.policy = InvariantNNet(
-                    n_actions=self.n_actions,
-                    num_features=num_feats,
-                    hidden_layers=self.hidden_layers,
-                    remix=self.remix,
-                    rescale=self.rescale,
-                )
-            else:
-                raise ValueError(
-                    f"Unknown policy_type: {policy_type}. Supported: 'mlp', 'invariant_nnet', 'linear'."
-                )
+            self.policy = create_policy(
+                policy_type=self.policy_type,
+                num_features=num_feats,
+                hidden_layers=self.hidden_layers,
+                remix=self.remix,
+                rescale=self.rescale,
+            )
 
-        # Internal search state
         self._stagnation_counter: torch.Tensor | None = None
         self._prev_best_fitness: torch.Tensor | None = None
 
     @property
     def is_deterministic(self) -> bool:
-        return self.selection_mode == MoveSelectionMode.ARGMAX or self.state_dependent_deterministic
+        return True
 
     @property
     def uses_group_information(self) -> bool:
-        """Whether this neural strategy takes peer or group features as inputs."""
-        if self.n_agents <= 1:
-            return False
-        cfg = self.feature_config
-        return bool(
-            cfg.use_action_peer_deltas
-            or cfg.use_net_peer_delta
-            or cfg.use_group_scores
-            or cfg.use_group_distances
-        )
+        """Whether this neural strategy uses multi-agent group features."""
+        return self.n_agents > 1 and self.feature_config.uses_group_information
 
     @property
     def hyperparameter_specs(self) -> list[HyperparameterSpec]:
         return [
-            HyperparameterSpec(
-                name="temperature",
-                param_type="float",
-                default=1.0,
-                low=0.01,
-                high=10.0,
-                log_scale=True,
-                description="Softmax temperature for move sampling.",
-            ),
-            HyperparameterSpec(
-                name="selection_mode",
-                param_type="str",
-                default="argmax",
-                choices=["argmax", "sample"],
-                description="Move decision rule (argmax or probabilistic sampling).",
-            ),
             HyperparameterSpec(
                 name="stop_at_local_optimum",
                 param_type="bool",
@@ -173,11 +93,9 @@ class NeuralLocalSearchStrategy(BaseStrategy):
     @property
     def hyperparameters(self) -> dict[str, Any]:
         return {
-            "eval_mode": self.eval_mode.value,
             "policy_type": self.policy_type,
             "features": self.feature_config.features,
-            "temperature": self.temperature,
-            "selection_mode": self.selection_mode.value,
+            "hidden_layers": list(self.hidden_layers),
             "stop_at_local_optimum": self.stop_at_local_optimum,
         }
 
@@ -208,23 +126,21 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         B, N = deltas.shape
         device = deltas.device
 
-        # Maintain stagnation counter
         if self._stagnation_counter is None or self._stagnation_counter.shape[0] != B:
             self._stagnation_counter = torch.zeros(B, dtype=torch.int64, device=device)
             self._prev_best_fitness = best_fitness.clone()
-
-        if self._prev_best_fitness is not None:
+        elif self._prev_best_fitness is None or self._prev_best_fitness.shape[0] != B:
+            self._prev_best_fitness = best_fitness.clone()
+        else:
             improved = best_fitness > self._prev_best_fitness
             self._stagnation_counter[improved] = 0
             self._stagnation_counter[~improved] += 1
             self._prev_best_fitness = best_fitness.clone()
 
-        # Update n_agents if group_context is active
         if group_context is not None and group_context.n_agents != self.n_agents:
             self.n_agents = group_context.n_agents
             self.extractor.n_agents = self.n_agents
 
-        # 1. Feature extraction: shape (B, N, F)
         features = self.extractor.extract(
             states=states,
             deltas=deltas,
@@ -237,54 +153,12 @@ class NeuralLocalSearchStrategy(BaseStrategy):
             stagnation_counter=self._stagnation_counter,
         )
 
-        # 2. Forward pass through policy network: shape (B, N)
         with torch.no_grad():
-            if self.eval_mode == EvaluationMode.ALL_ACTIONS:
-                # Canonicalize candidate actions by sorting by descending delta_f.
-                # Guarantees permutation invariance across candidate loci.
-                _, sort_indices = torch.sort(deltas, dim=-1, descending=True)
-                f_dim = features.shape[-1]
-                gather_idx = sort_indices.unsqueeze(-1).expand(B, N, f_dim)
-                features_sorted = torch.gather(features, dim=1, index=gather_idx)
+            logits = self.policy(features)
 
-                sorted_logits = self.policy(features_sorted)
+        chosen = torch.argmax(logits, dim=-1)
+        probs = F.softmax(logits, dim=-1)
 
-                # Scatter logits back to the original action indices: shape (B, N)
-                logits = torch.empty_like(sorted_logits).scatter_(
-                    dim=-1, index=sort_indices, src=sorted_logits
-                )
-            else:
-                logits = self.policy(features)
-
-        # 3. Action selection
-        probs: torch.Tensor | None = None
-        if self.selection_mode == MoveSelectionMode.ARGMAX:
-            chosen = torch.argmax(logits, dim=-1)
-            probs = F.softmax(logits / self.temperature, dim=-1)
-        else:
-            scaled_logits = logits / self.temperature
-            probs = F.softmax(scaled_logits, dim=-1)
-
-            if self.state_dependent_deterministic:
-                row_seeds = self._get_row_seeds(states, step)  # (B,)
-                action_idx = torch.arange(N, device=device, dtype=torch.int64).unsqueeze(
-                    0
-                )  # (1, N)
-                # Independent 64-bit integer linear hash per candidate action
-                h = (
-                    row_seeds.unsqueeze(1) * 6364136223846793005
-                    + action_idx * 1442695040888963407
-                    + 1
-                )
-                u_n = ((h.abs() % 2147483647).float() / 2147483647.0).clamp(1e-6, 1.0 - 1e-6)
-                gumbel = -torch.log(-torch.log(u_n))
-                chosen = torch.argmax(scaled_logits + gumbel, dim=-1)
-            else:
-                chosen = torch.multinomial(probs, num_samples=1, generator=self._generator).squeeze(
-                    -1
-                )
-
-        # Check if chosen move is improving
         chosen_deltas = torch.gather(deltas, dim=1, index=chosen.unsqueeze(1)).squeeze(1)
         is_improving = chosen_deltas > 0.0
 

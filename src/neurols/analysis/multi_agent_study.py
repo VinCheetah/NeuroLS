@@ -1,8 +1,8 @@
 """Multi-agent and multi-model comparative experimental framework.
 
-Compares neural local search architectures (InvariantNNet, Peer-Invariant action scorers,
-per-action neural variants) across different agent population sizes (e.g. 1, 4, 10 agents),
-with and without information sharing, under customizable stopping criteria (steps, time, budget).
+Compares neural local search architectures (LinearScorer, MLPPolicy, InvariantNNet)
+and classical baselines across different agent population sizes, with and without
+information sharing, under customizable stopping criteria.
 """
 
 from __future__ import annotations
@@ -12,9 +12,10 @@ import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+import torch
 
 from neurols.analysis.plotting import (
     plot_fitness_vs_agents,
@@ -28,20 +29,16 @@ from neurols.core.problem import BatchedProblem
 from neurols.core.runner import BatchedRunner
 from neurols.core.trajectory import Trajectory
 from neurols.strategies.base import BaseStrategy
-from neurols.strategies.classical import (
-    FirstImprovement,
-    HillClimber,
-    RandomWalk,
-    SimulatedAnnealing,
-    TabuSearch,
-)
-from neurols.strategies.neural.features import (
-    FEATURE_REGISTRY,
-    FeatureConfig,
-)
+from neurols.strategies.neural.features import FEATURE_REGISTRY, FeatureConfig
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
-from neurols.training.base import GenerationRecord
+from neurols.strategies.registry import (
+    create_classical_strategy,
+    is_classical_strategy,
+    parse_hidden_layers,
+)
+from neurols.training.base import GenerationRecord, TrainResult
 from neurols.training.cma_es import CMAESOptimizer
+from neurols.training.registry import load_model_checkpoint, save_model_checkpoint
 from neurols.types import StoppingCriteria
 
 
@@ -50,16 +47,15 @@ class ModelSpec:
     """Specification of a strategy or neural model variant."""
 
     name: str
-    model_type: str = "neural"  # "neural" or "classical"
-    policy_type: str = "linear"  # "linear", "mlp", "deepsets", "peer_invariant", etc.
-    eval_mode: str = "per_action"  # "per_action" or "all_actions"
+    model_type: Literal["neural", "classical"] = "neural"
+    policy_type: str = "mlp"
     features: str | list[str] | None = None
+    hidden_layers: tuple[int, ...] = (10, 5)
     n_agents: int = 1
     description: str = ""
 
     def to_strategy(
         self,
-        n_actions: int = 20,
         n_agents: int = 1,
         steps: int = 100,
         seed: int | None = None,
@@ -67,33 +63,110 @@ class ModelSpec:
         """Instantiate a runnable BaseStrategy from this ModelSpec."""
         agents = max(self.n_agents, n_agents)
         if self.model_type == "classical":
-            name_lower = self.name.lower()
-            if "first" in name_lower:
-                return FirstImprovement(order="random", seed=seed, name=self.name)
-            elif "tabu" in name_lower:
-                return TabuSearch(tenure=5, name=self.name)
-            elif "random" in name_lower:
-                return RandomWalk(exploration_rate=1.0, seed=seed, name=self.name)
-            elif "simulated" in name_lower or "anneal" in name_lower:
-                return SimulatedAnnealing(max_steps=steps, seed=seed, name=self.name)
-            else:
-                return HillClimber(name=self.name)
-        else:
-            feat_cfg = FeatureConfig.from_specs(self.features, mode=self.eval_mode)
-            return NeuralLocalSearchStrategy(
-                name=self.name,
-                policy_type=self.policy_type,  # type: ignore
-                eval_mode=self.eval_mode,
-                feature_config=feat_cfg,
-                n_actions=n_actions,
-                n_agents=agents,
+            return create_classical_strategy(
+                self.name,
                 max_steps=steps,
                 seed=seed,
+                display_name=self.name,
             )
 
+        feat_cfg = FeatureConfig.from_specs(self.features)
+        return NeuralLocalSearchStrategy(
+            name=self.name,
+            policy_type=self.policy_type,  # type: ignore[arg-type]
+            feature_config=feat_cfg,
+            hidden_layers=self.hidden_layers,
+            n_agents=agents,
+            max_steps=steps,
+            seed=seed,
+        )
 
-# Suite: Classical Baselines Only
-BASELINES_SUITE = [
+    @classmethod
+    def parse(cls, spec_str: str, default_idx: int = 1) -> ModelSpec:
+        """Parse a CLI model specification string into a ModelSpec.
+
+        Supports:
+        - Key-value format: "name=Net,policy=mlp,features=@basic,agents=4"
+        - Classical name: "HillClimber", "TabuSearch"
+        - Saved checkpoint reference: "exp:model", "path/to/ckpt.json"
+        """
+        raw = spec_str.strip()
+        if "=" in raw:
+            tokens = [t.strip() for t in raw.replace(";", ",").split(",") if t.strip()]
+            params: dict[str, str] = {}
+            features_list: list[str] = []
+            last_key: str | None = None
+            for token in tokens:
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    k_clean = k.strip().lower()
+                    v_clean = v.strip()
+                    last_key = k_clean
+                    if k_clean in ("feature", "features", "feat"):
+                        features_list.append(v_clean)
+                    else:
+                        params[k_clean] = v_clean
+                elif last_key in ("hidden", "hidden_layers"):
+                    params[last_key] = f"{params[last_key]},{token}"
+                else:
+                    features_list.append(token)
+
+            name = params.get("name", f"Model_{default_idx}")
+            agents_str = params.get("agents", params.get("m", params.get("n_agents", "1")))
+            try:
+                model_agents = max(1, int(agents_str))
+            except ValueError:
+                model_agents = 1
+
+            m_type = params.get("type", params.get("model_type", "neural")).lower()
+            if m_type == "classical" or is_classical_strategy(name):
+                return cls(
+                    name=name,
+                    model_type="classical",
+                    n_agents=model_agents,
+                    description=params.get("description", "Classical strategy"),
+                )
+
+            policy_type = params.get("policy", params.get("policy_type", "mlp"))
+            hidden_raw = params.get("hidden", params.get("hidden_layers", "10,5"))
+            hidden_layers = parse_hidden_layers(hidden_raw) or (10, 5)
+            features_str = ",".join(features_list) if features_list else None
+            return cls(
+                name=name,
+                model_type="neural",
+                policy_type=policy_type,
+                features=features_str,
+                hidden_layers=hidden_layers,
+                n_agents=model_agents,
+                description=params.get("description", f"{policy_type} neural policy"),
+            )
+
+        if is_classical_strategy(raw):
+            return cls(name=raw, model_type="classical", description="Classical baseline")
+
+        if raw.endswith(".json"):
+            return cls(
+                name=raw,
+                model_type="neural",
+                description=f"Saved checkpoint: {raw}",
+            )
+
+        if ":" in raw or "/" in raw:
+            return cls(
+                name=raw,
+                model_type="neural",
+                description=f"Saved model: {raw}",
+            )
+
+        return cls(
+            name=raw,
+            model_type="neural",
+            policy_type="mlp",
+            description=f"Model or checkpoint query: {raw}",
+        )
+
+
+BASELINES_SUITE: list[ModelSpec] = [
     ModelSpec(
         name="HillClimber",
         model_type="classical",
@@ -110,208 +183,177 @@ BASELINES_SUITE = [
         description="Tabu Search with short-term tenure memory.",
     ),
     ModelSpec(
-        name="SimulatedAnnealing",
+        name="RandomWalk",
         model_type="classical",
-        description="Simulated Annealing with geometric cooling schedule.",
-    ),
-    ModelSpec(
-        name="RandomWalk", model_type="classical", description="Unbiased random walk exploration."
+        description="Unbiased random walk exploration.",
     ),
 ]
 
-# Preset 1: Action-Level Neural Local Search vs Baselines
-PER_ACTION_STUDY_SUITE = [
+FEATURES_STUDY_SUITE: list[ModelSpec] = [
     ModelSpec(
-        name="NN_MLP_Sharing (Per-Action)",
+        name="MLP_Sharing",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
-        features="@action_basic,peer_deltas",
-        description="MLP policy (10, 5) with basic peer distance delta sharing.",
+        features="@basic,peer_deltas",
+        description="MLP (10, 5) with dual-pole delta ranks and peer distance deltas.",
     ),
     ModelSpec(
-        name="NN_MLP_RankedDelta (Per-Action)",
+        name="MLP_RankedDelta",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
         features="ranked_delta",
-        description="MLP policy (10, 5) using dual-pole normalized ranks (unshared).",
+        description="MLP (10, 5) using dual-pole normalized ranks only.",
     ),
     ModelSpec(
-        name="NN_MLP_DeltaOnly (Per-Action)",
+        name="MLP_DeltaOnly",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
         features="delta",
-        description="MLP policy (10, 5) using raw delta fitness only (unshared).",
+        description="MLP (10, 5) using raw delta fitness only.",
     ),
     ModelSpec(
-        name="HillClimber (Baseline)",
-        model_type="classical",
-        description="Classical Greedy Steepest Ascent baseline (group-agnostic).",
-    ),
-    ModelSpec(
-        name="TabuSearch (Baseline)",
-        model_type="classical",
-        description="Classical Tabu Search baseline (group-agnostic).",
-    ),
-    ModelSpec(
-        name="SimulatedAnnealing (Baseline)",
-        model_type="classical",
-        description="Simulated Annealing baseline.",
-    ),
-]
-
-# Preset 2: Architectures Comparison (MLP vs InvariantNNet vs Linear)
-ARCHITECTURES_SUITE = [
-    ModelSpec(
-        name="LinearScorer (Per-Action)",
-        model_type="neural",
-        policy_type="linear",
-        eval_mode="per_action",
-        features="@basic",
-        description="Interpretable linear model combining delta and rank.",
-    ),
-    ModelSpec(
-        name="MLP_PerAction (Per-Action)",
-        model_type="neural",
-        policy_type="mlp",
-        eval_mode="per_action",
-        features="@basic",
-        description="MLP (10, 5) evaluating candidate moves independently.",
-    ),
-    ModelSpec(
-        name="InvariantNNet (All-Actions)",
-        model_type="neural",
-        policy_type="invariant_nnet",
-        eval_mode="all_actions",
-        features="@basic",
-        description="Permutation-equivariant DeepSets network (10, 5) over neighborhood moves.",
-    ),
-    ModelSpec(
-        name="MLP_Sharing (Per-Action)",
-        model_type="neural",
-        policy_type="mlp",
-        eval_mode="per_action",
-        features="@action_basic,peer_deltas",
-        description="MLP (10, 5) with peer distance sharing.",
-    ),
-    ModelSpec(
-        name="HillClimber (Baseline)",
+        name="HillClimber",
         model_type="classical",
         description="Classical Greedy Steepest Ascent baseline.",
     ),
     ModelSpec(
-        name="TabuSearch (Baseline)",
+        name="TabuSearch",
         model_type="classical",
-        description="Tabu Search baseline with short-term memory tenure.",
+        description="Classical Tabu Search baseline.",
     ),
 ]
 
-# Preset 3: Full Comparison Suite
-FULL_COMPARISON_SUITE = [
+ARCHITECTURES_SUITE: list[ModelSpec] = [
     ModelSpec(
-        name="NN_Linear_Basic",
+        name="Linear_Basic",
         model_type="neural",
         policy_type="linear",
-        eval_mode="per_action",
         features="@basic",
-        description="Linear policy scoring delta and rank.",
+        description="Interpretable linear policy combining delta and ranked_delta.",
     ),
     ModelSpec(
-        name="NN_MLP_Sharing",
+        name="MLP_Basic",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
-        features="@action_basic,peer_deltas",
+        features="@basic",
+        description="MLP (10, 5) scoring each candidate move independently.",
+    ),
+    ModelSpec(
+        name="Invariant_Basic",
+        model_type="neural",
+        policy_type="invariant",
+        features="@basic",
+        description="Permutation-equivariant DeepSets network (10, 5).",
+    ),
+    ModelSpec(
+        name="MLP_Sharing",
+        model_type="neural",
+        policy_type="mlp",
+        features="@basic,peer_deltas",
+        description="MLP (10, 5) with peer distance sharing.",
+    ),
+    ModelSpec(
+        name="HillClimber",
+        model_type="classical",
+        description="Classical Greedy Steepest Ascent baseline.",
+    ),
+    ModelSpec(
+        name="TabuSearch",
+        model_type="classical",
+        description="Tabu Search baseline.",
+    ),
+]
+
+FULL_COMPARISON_SUITE: list[ModelSpec] = [
+    ModelSpec(
+        name="Linear_Basic",
+        model_type="neural",
+        policy_type="linear",
+        features="@basic",
+        description="Linear policy scoring delta and ranked_delta.",
+    ),
+    ModelSpec(
+        name="MLP_Sharing",
+        model_type="neural",
+        policy_type="mlp",
+        features="@basic,peer_deltas",
         description="MLP (10, 5) with peer distance delta sharing.",
     ),
     ModelSpec(
-        name="InvariantNNet_Sharing",
+        name="Invariant_Sharing",
         model_type="neural",
-        policy_type="invariant_nnet",
-        eval_mode="all_actions",
-        features="@action_basic,peer_deltas",
+        policy_type="invariant",
+        features="@basic,peer_deltas",
         description="Invariant DeepSets network (10, 5) with peer distance sharing.",
     ),
     ModelSpec(
-        name="NN_MLP_RankedDelta",
+        name="MLP_RankedDelta",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
         features="ranked_delta",
         description="Scale-invariant normalized ranks per action.",
     ),
     ModelSpec(
-        name="HillClimber (Baseline)",
+        name="HillClimber",
         model_type="classical",
         description="Greedy Steepest Ascent baseline.",
     ),
     ModelSpec(
-        name="TabuSearch (Baseline)",
+        name="TabuSearch",
         model_type="classical",
-        description="Tabu Search baseline with short-term memory tenure.",
-    ),
-    ModelSpec(
-        name="SimulatedAnnealing (Baseline)",
-        model_type="classical",
-        description="Simulated Annealing baseline.",
+        description="Tabu Search baseline.",
     ),
 ]
 
-DEFAULT_MULTIAGENT_MODELS = [
+DEFAULT_MULTIAGENT_MODELS: list[ModelSpec] = [
     ModelSpec(
-        name="NN_MLP_Sharing",
+        name="MLP_Sharing",
         model_type="neural",
         policy_type="mlp",
-        eval_mode="per_action",
-        features="@action_basic,peer_deltas",
+        features="@basic,peer_deltas",
         description="MLP (10, 5) with peer distance sharing.",
     ),
     ModelSpec(
-        name="InvariantNNet_Sharing",
+        name="Invariant_Sharing",
         model_type="neural",
-        policy_type="invariant_nnet",
-        eval_mode="all_actions",
-        features="@action_basic,peer_deltas",
+        policy_type="invariant",
+        features="@basic,peer_deltas",
         description="Invariant DeepSets network (10, 5) with peer distance sharing.",
     ),
     ModelSpec(
-        name="NN_Linear (Unshared)",
+        name="Linear_Basic",
         model_type="neural",
         policy_type="linear",
-        eval_mode="per_action",
         features="@basic",
-        description="Linear neural model with delta and ranked delta.",
+        description="Linear neural model with delta and ranked_delta.",
     ),
     ModelSpec(
-        name="HillClimber (Baseline)",
+        name="HillClimber",
         model_type="classical",
         description="Greedy Steepest Ascent baseline.",
     ),
     ModelSpec(
-        name="TabuSearch (Baseline)",
+        name="TabuSearch",
         model_type="classical",
-        description="Tabu Search baseline with short-term memory tenure.",
+        description="Tabu Search baseline.",
     ),
 ]
 
 
 def get_study_suite(preset: str) -> list[ModelSpec]:
-    """Retrieve predefined model suites by name."""
-    p = preset.lower().replace("-", "_").replace(" ", "_")
-    if "base" in p:
-        return BASELINES_SUITE
-    elif "action" in p:
-        return PER_ACTION_STUDY_SUITE
-    elif "arch" in p:
-        return ARCHITECTURES_SUITE
-    elif "full" in p or "all" in p:
-        return FULL_COMPARISON_SUITE
-    elif "multi" in p:
-        return DEFAULT_MULTIAGENT_MODELS
-    else:
-        return ARCHITECTURES_SUITE
+    """Retrieve predefined model suites by preset name."""
+    p = preset.strip().lower().replace("-", "_")
+    if p in ("baselines", "baseline"):
+        return list(BASELINES_SUITE)
+    if p in ("features", "ablation"):
+        return list(FEATURES_STUDY_SUITE)
+    if p in ("architectures", "arch"):
+        return list(ARCHITECTURES_SUITE)
+    if p in ("full", "all"):
+        return list(FULL_COMPARISON_SUITE)
+    if p in ("multiagent", "multi"):
+        return list(DEFAULT_MULTIAGENT_MODELS)
+    return list(ARCHITECTURES_SUITE)
 
 
 @dataclass
@@ -364,11 +406,7 @@ class MultiAgentStudyResult:
 
 
 class MultiAgentStudy:
-    """Orchestrates comprehensive multi-model, multi-agent comparative experiments.
-
-    Correctly identifies group-aware vs group-agnostic strategies (e.g. HillClimber),
-    eliminating redundant computation when sharing has no mathematical effect.
-    """
+    """Orchestrates comparative multi-model, multi-agent experiments."""
 
     def __init__(
         self,
@@ -380,9 +418,9 @@ class MultiAgentStudy:
         stopping_criteria: StoppingCriteria | None = None,
         train_generations: int = 8,
         train_popsize: int = 10,
-        train_eval_steps: int = 30,
+        train_eval_steps: int = 40,
         train_eval_restarts: int = 6,
-        train_sigma0: float = 0.3,
+        train_sigma0: float = 0.5,
         test_restarts: int = 12,
         seed: int = 42,
     ) -> None:
@@ -406,55 +444,31 @@ class MultiAgentStudy:
         n_agents: int,
         share_info: bool,
         train_callback: Callable[[GenerationRecord], None] | None = None,
-    ) -> tuple[BaseStrategy, list[GenerationRecord]]:
-        """Instantiate and optionally pre-train the model with CMA-ES specifically for n_agents."""
+    ) -> tuple[BaseStrategy, TrainResult | None]:
+        """Instantiate and optionally pre-train the model with CMA-ES."""
         if spec.model_type == "classical":
-            name_lower = spec.name.lower()
-            if "first" in name_lower:
-                return FirstImprovement(), []
-            elif "random" in name_lower:
-                return RandomWalk(), []
-            elif "tabu" in name_lower:
-                return TabuSearch(tenure=5), []
-            else:
-                return HillClimber(), []
+            return spec.to_strategy(n_agents=n_agents, seed=self.seed), None
 
-        # Check if model is a saved checkpoint and train_generations == 0
         if self.train_generations == 0:
             try:
-                from neurols.training.registry import load_model_checkpoint
-
-                loaded_strat, _ = load_model_checkpoint(
-                    spec.name,
-                    override_n_actions=self.train_problem.dimension,
-                    override_n_agents=n_agents,
-                )
-                if loaded_strat is not None:
-                    return loaded_strat, []
-            except Exception:
+                loaded_strat, _ = load_model_checkpoint(spec.name, override_n_agents=n_agents)
+                return loaded_strat, None
+            except FileNotFoundError:
                 pass
 
-        # Neural Model
-        group_cfg = GroupConfig(
-            n_agents=n_agents,
-            share_distances=share_info,
-            share_delta_scores=share_info,
-            share_ranks=share_info,
-            share_approachs=share_info,
-        )
-        feat_cfg = FeatureConfig.from_specs(spec.features, mode=spec.eval_mode)
+        group_cfg = GroupConfig(n_agents=n_agents, share_info=share_info)
+        feat_cfg = FeatureConfig.from_specs(spec.features)
 
         strategy = NeuralLocalSearchStrategy(
             name=f"{spec.name}_M{n_agents}",
-            policy_type=spec.policy_type,  # type: ignore
-            eval_mode=spec.eval_mode,
+            policy_type=spec.policy_type,  # type: ignore[arg-type]
             feature_config=feat_cfg,
-            n_actions=self.train_problem.dimension,
+            hidden_layers=spec.hidden_layers,
             n_agents=n_agents,
+            max_steps=self.train_eval_steps,
             seed=self.seed,
         )
 
-        history: list[GenerationRecord] = []
         if self.train_generations > 0:
             optimizer = CMAESOptimizer(
                 strategy=strategy,
@@ -470,15 +484,16 @@ class MultiAgentStudy:
                 n_generations=self.train_generations,
                 callback=train_callback,
             )
-            history = res.history
+            return strategy, res
 
-        return strategy, history
+        return strategy, None
 
     def run(
         self,
         output_dir: Path | str = "experiments/multi_agent_study",
         progress_callback: Callable[[str, int, int], None] | None = None,
         train_callback: Callable[[str, int, int, GenerationRecord], None] | None = None,
+        save_checkpoints: bool = True,
     ) -> MultiAgentStudyResult:
         """Run the full comparative study across all conditions."""
         out_path = Path(output_dir)
@@ -488,13 +503,10 @@ class MultiAgentStudy:
         training_histories: dict[str, list[dict[str, Any]]] = {}
         raw_training_histories: dict[str, list[GenerationRecord]] = {}
 
-        # 1. Pre-calculate active conditions, taking into account group awareness
         conditions: list[tuple[ModelSpec, int, bool, bool]] = []
         for spec in self.models:
             for m in self.agent_counts:
-                # Test whether model at m is group-aware
-                feat_cfg = FeatureConfig.from_specs(spec.features, mode=spec.eval_mode)
-
+                feat_cfg = FeatureConfig.from_specs(spec.features)
                 is_group_aware = (
                     spec.model_type == "neural"
                     and m > 1
@@ -506,7 +518,6 @@ class MultiAgentStudy:
                 )
 
                 if not is_group_aware:
-                    # Group-agnostic (or M=1): only run once, sharing is irrelevant
                     conditions.append((spec, m, False, False))
                 else:
                     for share in self.sharing_modes:
@@ -523,29 +534,25 @@ class MultiAgentStudy:
             if progress_callback:
                 progress_callback(cond_desc, cond_idx, total_conditions)
 
-            # 2. Train / instantiate strategy
             def _inner_train_cb(rec: GenerationRecord, current_desc: str = cond_desc) -> None:
                 if train_callback is not None:
                     train_callback(current_desc, rec.generation + 1, self.train_generations, rec)
 
-            strategy, train_hist = self._train_model(
+            strategy, train_res = self._train_model(
                 spec,
                 n_agents=m,
                 share_info=share,
                 train_callback=_inner_train_cb if train_callback else None,
             )
-            if train_hist:
-                hist_key = f"{spec.name}_M{m}_{'sharing' if share else 'noshare'}"
-                training_histories[hist_key] = [asdict(h) for h in train_hist]
-                raw_training_histories[hist_key] = train_hist
-                try:
-                    from neurols.training.registry import (
-                        DEFAULT_CHECKPOINT_ROOT,
-                        save_model_checkpoint,
-                    )
 
+            if train_res is not None and train_res.history:
+                hist_key = f"{spec.name}_M{m}_{'sharing' if share else 'noshare'}"
+                training_histories[hist_key] = [asdict(h) for h in train_res.history]
+                raw_training_histories[hist_key] = train_res.history
+                if save_checkpoints and isinstance(strategy, NeuralLocalSearchStrategy):
                     save_model_checkpoint(
                         strategy=strategy,
+                        train_result=train_res,
                         experiment_name="multiagent_study",
                         model_name=hist_key,
                         problem_config={
@@ -564,20 +571,10 @@ class MultiAgentStudy:
                             "share_info": share,
                             "seed": self.seed,
                         },
-                        base_dir=DEFAULT_CHECKPOINT_ROOT,
+                        base_dir=out_path / "checkpoints",
                     )
-                except Exception:
-                    pass
 
-            # 3. Run rollout on test problem
-            group_cfg = GroupConfig(
-                n_agents=m,
-                share_distances=share,
-                share_delta_scores=share,
-                share_ranks=share,
-                share_approachs=share,
-            )
-
+            group_cfg = GroupConfig(n_agents=m, share_info=share)
             runner = BatchedRunner(
                 problem=self.test_problem,
                 strategy=strategy,
@@ -585,9 +582,6 @@ class MultiAgentStudy:
                 group_config=group_cfg,
                 record_history=True,
             )
-
-            # Common initial states across sharing conditions for the same agent count m
-            import torch
 
             g_test = torch.Generator(device=self.test_problem.device)
             if self.seed is not None:
@@ -608,9 +602,7 @@ class MultiAgentStudy:
             )
             trajectories[traj_key] = traj
 
-            # 4. Compute group / team performance metrics
-            n_groups = self.test_restarts
-            best_fits = traj.best_fitness.view(n_groups, m)
+            best_fits = traj.best_fitness.view(self.test_restarts, m)
             team_best_per_group = best_fits.max(dim=1).values.detach().cpu().numpy()
 
             mean_team_best = float(np.mean(team_best_per_group))
@@ -620,21 +612,22 @@ class MultiAgentStudy:
             mean_steps_val = float(traj.steps_taken.float().mean().item())
 
             m_label = f"{re.sub(r'_M\d+$', '', spec.name)}_M{m}"
-            rec = MultiAgentRunRecord(
-                model_name=m_label,
-                n_agents=m,
-                share_info=share,
-                is_group_aware=is_group_aware,
-                mean_team_best_fitness=mean_team_best,
-                std_team_best_fitness=std_team_best,
-                mean_agent_fitness=mean_agent_fit,
-                mean_diversity=mean_div,
-                mean_steps=mean_steps_val,
-                mean_evaluations=traj.total_evaluations,
-                mean_elapsed_seconds=traj.elapsed_seconds,
-                termination_reasons={traj.termination_reason: 1},
+            records.append(
+                MultiAgentRunRecord(
+                    model_name=m_label,
+                    n_agents=m,
+                    share_info=share,
+                    is_group_aware=is_group_aware,
+                    mean_team_best_fitness=mean_team_best,
+                    std_team_best_fitness=std_team_best,
+                    mean_agent_fitness=mean_agent_fit,
+                    mean_diversity=mean_div,
+                    mean_steps=mean_steps_val,
+                    mean_evaluations=traj.total_evaluations,
+                    mean_elapsed_seconds=traj.elapsed_seconds,
+                    termination_reasons={traj.termination_reason: 1},
+                )
             )
-            records.append(rec)
 
         result = MultiAgentStudyResult(
             experiment_name="MultiAgent_Architecture_Comparison",
@@ -649,27 +642,39 @@ class MultiAgentStudy:
 
         result.save(out_path / "study_results.json")
 
-        # 5. Generate comparison plots
-        plot_fitness_vs_agents(
-            records=records,
-            save_path=out_path / "fitness_vs_agents.png",
-            title=f"Best fitness vs. number of agents (N={self.test_problem.dimension})",
+        unique_agent_counts = {r.n_agents for r in records}
+        has_multiagent = any(r.n_agents > 1 for r in records)
+        has_sharing_pairs = any(
+            any(r.model_name == mod and r.n_agents == m and r.share_info for r in records)
+            and any(r.model_name == mod and r.n_agents == m and not r.share_info for r in records)
+            for mod in {r.model_name for r in records if r.is_group_aware}
+            for m in unique_agent_counts
+            if m > 1
         )
-        plot_sharing_gain_bars(
-            records=records,
-            save_path=out_path / "sharing_gain.png",
-            title="Gain from information sharing by group size",
-        )
+
+        if len(unique_agent_counts) > 1:
+            plot_fitness_vs_agents(
+                records=records,
+                save_path=out_path / "fitness_vs_agents.png",
+                title=f"Best fitness vs. number of agents (N={self.test_problem.dimension})",
+            )
+        if has_sharing_pairs:
+            plot_sharing_gain_bars(
+                records=records,
+                save_path=out_path / "sharing_gain.png",
+                title="Gain from information sharing by group size",
+            )
         plot_step_trajectories(
             trajectories=trajectories,
             save_path=out_path / "step_convergence.png",
             title="Convergence across conditions",
         )
-        plot_multiagent_diversity(
-            trajectories=trajectories,
-            save_path=out_path / "diversity_dynamics.png",
-            title="Group diversity across models",
-        )
+        if has_multiagent:
+            plot_multiagent_diversity(
+                trajectories=trajectories,
+                save_path=out_path / "diversity_dynamics.png",
+                title="Group diversity across models",
+            )
         if raw_training_histories:
             plot_multi_training_convergence(
                 histories=raw_training_histories,

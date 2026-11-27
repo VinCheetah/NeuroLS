@@ -47,13 +47,15 @@ from neurols.problems.nk_landscape import MultiNKLandscape, NKLandscape
 from neurols.problems.onemax import OneMax
 from neurols.strategies.base import BaseStrategy
 from neurols.strategies.classical import (
+    Emerging,
     FirstImprovement,
     HillClimber,
     RandomWalk,
-    SimulatedAnnealing,
     TabuSearch,
+    WorstImprovement,
 )
 from neurols.strategies.neural import (
+    POLICY_REGISTRY,
     BaseNeuralPolicy,
     FeatureConfig,
     FeatureExtractor,
@@ -63,21 +65,24 @@ from neurols.strategies.neural import (
     MLPPolicy,
     Net,
     NeuralLocalSearchStrategy,
-    PerActionScorer,
+    PolicySpec,
     compute_action_peer_deltas,
     compute_normalized_ranks,
+    create_policy,
+)
+from neurols.strategies.registry import (
+    CLASSICAL_REGISTRY,
+    create_classical_strategy,
+    resolve_strategy,
 )
 from neurols.strategies.tuning import HyperparameterTuner, TuningResult, TuningTrial
 from neurols.training.base import BaseOptimizer, GenerationRecord, TrainResult
 from neurols.training.cma_es import CMAESOptimizer
 from neurols.types import (
-    AnnealingSchedule,
     DeviceType,
     HyperparameterSpec,
     MoveResult,
-    MoveSelectionMode,
     NeighborhoodType,
-    ProblemType,
     StepRecord,
     StoppingCriteria,
     TerminationReason,
@@ -92,7 +97,6 @@ __all__ = [
     "NKLandscape",
     "MultiNKLandscape",
     "OneMax",
-    "ProblemType",
     "NeighborhoodType",
     # Core & Multi-Agent
     "GroupConfig",
@@ -106,19 +110,22 @@ __all__ = [
     "DeviceType",
     "StoppingCriteria",
     "TerminationReason",
-    # Strategies
+    # Strategies & Registry
     "BaseStrategy",
     "HillClimber",
     "FirstImprovement",
+    "WorstImprovement",
+    "Emerging",
     "RandomWalk",
-    "SimulatedAnnealing",
     "TabuSearch",
-    "AnnealingSchedule",
+    "CLASSICAL_REGISTRY",
+    "create_classical_strategy",
+    "resolve_strategy",
     "HyperparameterSpec",
     "HyperparameterTuner",
     "TuningResult",
     "TuningTrial",
-    # Neural Strategies
+    # Neural Strategies & Policies
     "NeuralLocalSearchStrategy",
     "FeatureConfig",
     "FeatureExtractor",
@@ -127,11 +134,12 @@ __all__ = [
     "BaseNeuralPolicy",
     "LinearScorer",
     "MLPPolicy",
-    "PerActionScorer",
+    "InvariantNNet",
     "Net",
     "InvariantModule",
-    "InvariantNNet",
-    "MoveSelectionMode",
+    "POLICY_REGISTRY",
+    "PolicySpec",
+    "create_policy",
     # Training & Neuroevolution
     "BaseOptimizer",
     "CMAESOptimizer",

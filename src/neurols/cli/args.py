@@ -1,25 +1,36 @@
+"""Shared Typer CLI option definitions for NeuroLS."""
+
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Annotated
 
 import typer
-
-from neurols.types import Device
 
 StrategyOption = Annotated[
     str,
     typer.Option(
         "--strategy",
         "-s",
-        help="The strategy to use for the experiment.",
+        help="Strategy name (classical or 'neural').",
     ),
 ]
 
 StrategiesOption = Annotated[
-    list[str],
+    list[str] | None,
     typer.Option(
         "--strategy",
         "-s",
-        help="The strategies to use for the experiment.",
+        help="Strategies to benchmark (repeat for multiple).",
+    ),
+]
+
+ModelOption = Annotated[
+    str | None,
+    typer.Option(
+        "--model",
+        "-M",
+        help="Saved checkpoint ('exp:model', 'path.json') or inline spec.",
     ),
 ]
 
@@ -28,7 +39,23 @@ ModelsOption = Annotated[
     typer.Option(
         "--model",
         "-M",
-        help="Specify one or more model definitions (e.g. 'name=M1,mode=per_action,policy=mlp,features=@action_basic'). Repeat to compare multiple models.",
+        help="Model specs (e.g. 'name=Net,policy=mlp,features=@basic') or saved checkpoints.",
+    ),
+]
+
+PolicyTypeOption = Annotated[
+    str,
+    typer.Option(
+        "--policy-type",
+        help="Neural policy architecture: 'linear', 'mlp', or 'invariant'.",
+    ),
+]
+
+HiddenLayersOption = Annotated[
+    str,
+    typer.Option(
+        "--hidden-layers",
+        help="Comma-separated hidden layer sizes for mlp/invariant policies (e.g. '10,5').",
     ),
 ]
 
@@ -37,30 +64,8 @@ FeaturesOption = Annotated[
     typer.Option(
         "--features",
         "-f",
-        help="Features to include: comma-separated names or group keywords (e.g. '@action_basic,peer_deltas', '@all', '@scores').",
+        help="Feature channels or group keywords (e.g. '@basic,peer_deltas', '@all').",
     ),
-]
-
-EvalModeOption = Annotated[
-    str,
-    typer.Option(
-        "--mode",
-        help="Evaluation mode: 'per_action' (evaluate moves individually) or 'all_actions' (evaluate entire neighborhood jointly).",
-    ),
-]
-
-VisualisationsOption = Annotated[
-    list[str],
-    typer.Option(
-        "--visualisation",
-        "-v",
-        help="Visualisation names (repeat the option to display several charts).",
-    ),
-]
-
-LiveOption = Annotated[
-    bool,
-    typer.Option("--live", help="Update live-compatible visualisations during execution."),
 ]
 
 NOption = Annotated[
@@ -70,7 +75,7 @@ NOption = Annotated[
         "-n",
         "--N",
         "-N",
-        help="The number of loci in the NK landscape.",
+        help="Number of loci (bits) in the NK landscape.",
         min=1,
     ),
 ]
@@ -82,34 +87,16 @@ KOption = Annotated[
         "-k",
         "--K",
         "-K",
-        help="The number of interactions in the NK landscape.",
+        help="Number of epistatic interactions per locus in the NK landscape.",
         min=0,
     ),
 ]
 
-
-def device_callback(value: str | Device) -> Device:
-    return value if isinstance(value, Device) else Device(value)
-
-
-DeviceOption = Annotated[
-    Device,
+TopologyOption = Annotated[
+    str,
     typer.Option(
-        "--device",
-        "-d",
-        help="The device to use for the experiment (cpu or gpu).",
-        callback=device_callback,
-    ),
-]
-
-NbInstancesOption = Annotated[
-    int,
-    typer.Option(
-        "--nb-instances",
-        "-i",
-        help="The number of instances to run.",
-        min=1,
-        max=10,
+        "--topology",
+        help="NK interaction topology ('adjacent' or 'random').",
     ),
 ]
 
@@ -119,7 +106,7 @@ NbRestartsOption = Annotated[
         "--restarts",
         "--nb-restarts",
         "-r",
-        help="The number of restarts per instance.",
+        help="Number of independent restarts.",
         min=1,
     ),
 ]
@@ -127,10 +114,10 @@ NbRestartsOption = Annotated[
 PopulationSizeOption = Annotated[
     int,
     typer.Option(
-        "--population-size",
         "--popsize",
+        "--population-size",
         "-p",
-        help="CMA-ES population size (number of candidate policies evaluated per generation).",
+        help="CMA-ES population size per generation.",
         min=1,
     ),
 ]
@@ -141,7 +128,7 @@ NbAgentsOption = Annotated[
         "--agents",
         "--nb-agents",
         "-m",
-        help="Number of agents per group (1 for a single agent).",
+        help="Number of agents per group (1 for single-agent).",
         min=1,
     ),
 ]
@@ -150,7 +137,7 @@ SharedInfoOption = Annotated[
     bool,
     typer.Option(
         "--shared-info/--no-shared-info",
-        help="Whether agents share information within a group.",
+        help="Whether agents share peer information within a group.",
     ),
 ]
 
@@ -158,7 +145,7 @@ SeedOption = Annotated[
     int,
     typer.Option(
         "--seed",
-        help="The random seed for the experiment.",
+        help="Random seed for reproducibility.",
     ),
 ]
 
@@ -167,7 +154,7 @@ NbGenerationsOption = Annotated[
     typer.Option(
         "--generations",
         "-g",
-        help="The number of generations for training.",
+        help="Number of CMA-ES generations.",
         min=1,
     ),
 ]
@@ -176,7 +163,7 @@ Sigma0Option = Annotated[
     float,
     typer.Option(
         "--sigma0",
-        help="Initial mutation step-size (standard deviation) for CMA-ES.",
+        help="Initial CMA-ES mutation step size.",
         min=0.01,
         max=5.0,
     ),
@@ -186,7 +173,7 @@ EvalRestartsOption = Annotated[
     int,
     typer.Option(
         "--eval-restarts",
-        help="Number of rollouts/restarts per candidate during training evaluation.",
+        help="Restarts per candidate during training evaluation.",
         min=1,
     ),
 ]
@@ -195,7 +182,7 @@ EvalStepsOption = Annotated[
     int,
     typer.Option(
         "--eval-steps",
-        help="Number of search steps per rollout during training evaluation.",
+        help="Search steps per rollout during training evaluation.",
         min=1,
     ),
 ]
@@ -204,7 +191,7 @@ PlotOption = Annotated[
     bool,
     typer.Option(
         "--plot/--no-plot",
-        help="Whether to generate plots for the experiment.",
+        help="Whether to generate and save plots.",
     ),
 ]
 
@@ -212,7 +199,7 @@ PlotsOption = Annotated[
     str | None,
     typer.Option(
         "--plots",
-        help="Plots to generate: comma-separated names or keywords ('@default', '@all', '@benchmark', '@explore', '@training', etc.).",
+        help="Plot names or keywords ('@default', '@all', '@benchmark', '@explore').",
     ),
 ]
 
@@ -220,35 +207,35 @@ TrainingOption = Annotated[
     bool,
     typer.Option(
         "--train/--no-train",
-        "--train-nn/--no-train-nn",
-        help="Whether to train the neural strategy before benchmarking.",
+        help="Whether to train neural policies with CMA-ES before evaluation.",
     ),
 ]
-
-
-# Callback to transform into Path from pathlib
-def path_callback(value: str) -> Path:
-    return Path(value)
-
 
 OutputDirOption = Annotated[
     Path,
     typer.Option(
-        "--output-dir",
         "--out",
+        "--output-dir",
         "-o",
-        help="The output directory.",
+        help="Output directory for results and plots.",
     ),
-    path_callback,
+]
+
+CheckpointDirOption = Annotated[
+    Path,
+    typer.Option(
+        "--ckpt-dir",
+        help="Root directory for model checkpoints.",
+    ),
 ]
 
 NbIterationsOption = Annotated[
     int | None,
     typer.Option(
-        "--nb-iterations",
         "--steps",
+        "--nb-iterations",
         "-t",
-        help="The maximum number of iterations / steps.",
+        help="Maximum search steps.",
         min=1,
     ),
 ]
@@ -256,10 +243,10 @@ NbIterationsOption = Annotated[
 NbBudgetOption = Annotated[
     int | None,
     typer.Option(
-        "--nb-budget",
         "--budget",
+        "--nb-budget",
         "-b",
-        help="Maximum function / evaluation budget.",
+        help="Maximum function evaluation budget.",
         min=1,
     ),
 ]
@@ -267,8 +254,8 @@ NbBudgetOption = Annotated[
 NbTimeOption = Annotated[
     float | None,
     typer.Option(
-        "--nb-time",
         "--time",
+        "--nb-time",
         help="Maximum wall-clock time limit in seconds.",
         min=0.01,
     ),

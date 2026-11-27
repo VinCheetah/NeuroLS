@@ -104,7 +104,6 @@ class BaseOptimizer(ABC):
     def train(
         self,
         n_generations: int,
-        checkpoint_dir: str | Path | None = None,
         callback: Callable[[GenerationRecord], None] | None = None,
     ) -> TrainResult:
         """Execute full evolutionary optimization run."""

@@ -1,7 +1,7 @@
 """Hyperparameter optimization and tuning for Local Search strategies.
 
 Allows automated exploration and tuning of hyperparameters (e.g. Tabu tenure,
-Simulated Annealing cooling rate and temperature) via Grid Search, Random Search,
+RandomWalk exploration rate) via Grid Search, Random Search,
 and CMA-ES parameter optimization.
 """
 

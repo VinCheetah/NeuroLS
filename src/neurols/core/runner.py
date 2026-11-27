@@ -175,7 +175,8 @@ class BatchedRunner:
                 best_fitness=best_fitness,
                 best_states=best_states,
             )
-            diversity_history.append(group_metrics.group_diversity)
+            if n_agents > 1:
+                diversity_history.append(group_metrics.group_diversity)
 
             # Compute neighborhood deltas (N evaluations per active batch member)
             deltas = self.problem.get_neighborhood_deltas(states)  # (B, N)
@@ -284,6 +285,8 @@ class BatchedRunner:
             diversity_history=diversity_history,
             metadata={
                 "strategy": self.strategy.name,
+                "n_agents": n_agents,
+                "share_info": self.group_config.share_info,
                 "hyperparameters": self.strategy.hyperparameters,
                 "elapsed_seconds": elapsed,
                 "steps_per_second": (total_batch_size * max(steps_taken.float().mean().item(), 1.0))
@@ -331,6 +334,8 @@ class TraditionalRunner:
         self.best_fitness = self.fitness
         self.best_state = self.state.clone()
         self.step_idx = 0
+        self.total_evaluations = 1
+        self.start_time = time.perf_counter()
         return self.fitness
 
     def step(self) -> StepRecord:
@@ -340,6 +345,7 @@ class TraditionalRunner:
         assert self.state is not None
 
         deltas = self.problem.get_neighborhood_deltas(self.state)
+        self.total_evaluations += self.problem.neighborhood_size
         curr_fit_t = torch.tensor([self.fitness], device=self.device)
         best_fit_t = torch.tensor([self.best_fitness], device=self.device)
 
@@ -357,6 +363,7 @@ class TraditionalRunner:
         if chosen >= 0 and not (move_res.stop_mask is not None and move_res.stop_mask[0].item()):
             self.state = self.problem.apply_moves(self.state, move_res.chosen_moves)
             self.fitness = float(self.problem.evaluate(self.state).item())
+            self.total_evaluations += 1
             if self.fitness > self.best_fitness:
                 self.best_fitness = self.fitness
                 self.best_state = self.state.clone()

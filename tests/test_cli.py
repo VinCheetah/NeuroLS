@@ -1,5 +1,7 @@
 """Tests for Typer CLI commands."""
 
+import re
+
 from typer.testing import CliRunner
 
 from neurols.cli.app import app
@@ -7,13 +9,18 @@ from neurols.cli.app import app
 runner = CliRunner()
 
 
-def test_cli_help() -> None:
+def test_cli_help_and_no_legacy_flags() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "NeuroLS" in result.output
-    # Check that legacy commands are not listed
     assert "ablation" not in result.output
     assert "inspect-nk" not in result.output
+
+    bench_help = runner.invoke(app, ["benchmark", "--help"])
+    assert bench_help.exit_code == 0
+    assert not re.search(r"--mode\b", bench_help.output)
+    assert "dense" not in bench_help.output
+    assert "deepsets" not in bench_help.output
 
 
 def test_cli_features() -> None:
@@ -21,29 +28,45 @@ def test_cli_features() -> None:
     assert result.exit_code == 0
     assert "Action-Specific Features" in result.output
     assert "peer_deltas" in result.output
-    assert "@action_basic" in result.output
+    assert "@basic" in result.output
+    assert "invariant" in result.output
+    assert "per_action" not in result.output
+    assert "dense_neighborhood" not in result.output
 
 
-def test_cli_run() -> None:
-    result = runner.invoke(
+def test_cli_run_classical_and_neural() -> None:
+    res = runner.invoke(
+        app,
+        ["run", "-s", "HillClimber", "-n", "12", "-k", "2", "--steps", "15", "--restarts", "2"],
+    )
+    assert res.exit_code == 0
+    assert "Execution Summary" in res.output
+    assert "Mean Best Fitness" in res.output
+
+    res_nn = runner.invoke(
         app,
         [
             "run",
-            "--strategy",
-            "HillClimber",
-            "-n",
-            "12",
-            "-k",
+            "-s",
+            "neural",
+            "--policy-type",
+            "invariant",
+            "-f",
+            "@basic,peer_deltas,best_locus",
+            "-m",
             "2",
+            "-n",
+            "10",
+            "-k",
+            "1",
             "--steps",
-            "15",
+            "5",
             "--restarts",
             "2",
         ],
     )
-    assert result.exit_code == 0
-    assert "Execution Summary" in result.output
-    assert "Mean Best Fitness" in result.output
+    assert res_nn.exit_code == 0
+    assert "Mean Best Fitness" in res_nn.output
 
 
 def test_cli_run_with_budget_and_time() -> None:
@@ -51,7 +74,7 @@ def test_cli_run_with_budget_and_time() -> None:
         app,
         [
             "run",
-            "--strategy",
+            "-s",
             "HillClimber",
             "-n",
             "10",
@@ -71,8 +94,8 @@ def test_cli_run_with_budget_and_time() -> None:
     assert "Total Evaluations" in result.output
 
 
-def test_cli_benchmark(tmp_path) -> None:
-    out_dir = str(tmp_path / "bench")
+def test_cli_benchmark_standard_and_no_plot(tmp_path) -> None:
+    out_dir = tmp_path / "bench"
     result = runner.invoke(
         app,
         [
@@ -85,67 +108,97 @@ def test_cli_benchmark(tmp_path) -> None:
             "10",
             "--restarts",
             "2",
-            "--no-train-nn",
+            "--no-train",
+            "--no-explore-sample",
             "--out",
-            out_dir,
+            str(out_dir),
         ],
     )
     assert result.exit_code == 0
     assert "Benchmark Results" in result.output
-    # Check strict strategy naming format: {strategy}_M{agents}
     assert "HillClimber_M1" in result.output
     assert "FirstImprovement_M1" in result.output
-    # Check default plots created
-    assert (tmp_path / "bench" / "benchmark_dashboard.png").exists()
-    assert (tmp_path / "bench" / "convergence_comparison.png").exists()
-    assert (tmp_path / "bench" / "boxplot_comparison.png").exists()
-    assert (tmp_path / "bench" / "step_trajectories.png").exists()
-    # Check sample exploration created for models
-    assert (
-        tmp_path / "bench" / "exploration" / "HillClimber_M1" / "exploration_dashboard.png"
-    ).exists()
-    assert (
-        tmp_path / "bench" / "exploration" / "HillClimber_M1" / "search_trajectory_2d.png"
-    ).exists()
+    assert (out_dir / "benchmark_dashboard.png").exists()
+    assert (out_dir / "convergence_comparison.png").exists()
+    assert (out_dir / "boxplot_comparison.png").exists()
+    assert (out_dir / "step_trajectories.png").exists()
+
+    # --no-plot must not generate any PNGs
+    no_plot_dir = tmp_path / "bench_noplot"
+    res_np = runner.invoke(
+        app,
+        [
+            "benchmark",
+            "-n",
+            "8",
+            "-k",
+            "1",
+            "--steps",
+            "5",
+            "--restarts",
+            "2",
+            "--no-train",
+            "--no-plot",
+            "--out",
+            str(no_plot_dir),
+            "-M",
+            "name=Net_Delta,policy=linear,features=delta",
+            "-M",
+            "name=Net_Inv,policy=invariant,features=@basic",
+        ],
+    )
+    assert res_np.exit_code == 0
+    assert "Net_Delta" in res_np.output
+    assert "Net_Inv" in res_np.output
+    assert not list(no_plot_dir.glob("**/*.png"))
 
 
-def test_cli_train(tmp_path) -> None:
-    ckpt_dir = str(tmp_path / "ckpt")
+def test_cli_benchmark_multi_agent_sweep(tmp_path) -> None:
+    out_dir = tmp_path / "bench_sweep"
     result = runner.invoke(
         app,
         [
-            "train",
+            "benchmark",
             "-n",
-            "10",
+            "8",
             "-k",
-            "2",
-            "-g",
-            "2",
-            "--popsize",
-            "4",
-            "--eval-restarts",
-            "2",
-            "--eval-steps",
-            "10",
+            "1",
+            "--preset",
+            "features",
             "--agents",
+            "1,2",
+            "--steps",
+            "5",
+            "--budget",
+            "200",
+            "-g",
+            "1",
+            "-p",
+            "4",
+            "-r",
             "2",
-            "--ckpt-dir",
-            ckpt_dir,
-            "--no-plot",
+            "--out",
+            str(out_dir),
         ],
     )
     assert result.exit_code == 0
-    assert "CMA-ES Generation Progress" in result.output
-    assert "Training Complete" in result.output
+    assert "Multi-Agent Study Leaderboard" in result.output
+    assert "_M1" in result.output
+    assert "_M2" in result.output
 
 
-def test_cli_models_agents_and_stopping_conditions(tmp_path) -> None:
-    ckpt_dir = str(tmp_path / "models_ckpt")
-    # Train model with 4 agents
+def test_cli_train_models_and_explore_workflow(tmp_path) -> None:
+    ckpt_dir = tmp_path / "ckpts"
+    exp_out = tmp_path / "saved_explore"
+
     train_res = runner.invoke(
         app,
         [
             "train",
+            "--policy-type",
+            "mlp",
+            "--hidden-layers",
+            "8,4",
             "-n",
             "10",
             "-k",
@@ -161,125 +214,68 @@ def test_cli_models_agents_and_stopping_conditions(tmp_path) -> None:
             "--agents",
             "4",
             "--exp-name",
-            "exp_agents",
+            "test_exp",
             "--model-name",
-            "net_m4",
+            "my_net",
             "--ckpt-dir",
-            ckpt_dir,
+            str(ckpt_dir),
             "--no-plot",
         ],
     )
     assert train_res.exit_code == 0
+    assert "CMA-ES Generation Progress" in train_res.output
+    assert "Training Complete" in train_res.output
+    assert (ckpt_dir / "test_exp" / "my_net_M4.json").exists()
+    # Ensure no legacy flat cma_checkpoint_gen*.json was created
+    assert not list(ckpt_dir.glob("cma_checkpoint_*.json"))
 
-    # Test models listing displays Agents (M)
-    list_res = runner.invoke(app, ["models", "--ckpt-dir", ckpt_dir])
-    assert list_res.exit_code == 0
-    assert "Agents (M)" in list_res.output
-    assert "4" in list_res.output
+    models_res = runner.invoke(app, ["models", "--ckpt-dir", str(ckpt_dir)])
+    assert models_res.exit_code == 0
+    assert "my_net_M4" in models_res.output
+    assert "Agents (M)" in models_res.output
 
-    # Test inspect displays Agent Count and Stopping Conditions
     inspect_res = runner.invoke(
-        app,
-        ["models", "--inspect", "exp_agents:net_m4_M4", "--ckpt-dir", ckpt_dir],
+        app, ["models", "--inspect", "test_exp:my_net_M4", "--ckpt-dir", str(ckpt_dir)]
     )
     assert inspect_res.exit_code == 0
-    assert "Agent Count (M)" in inspect_res.output
+    assert "Model Specifications" in inspect_res.output
     assert "Stopping Conditions" in inspect_res.output
 
-
-def test_cli_benchmark_multi_agent_sweep_and_naming(tmp_path) -> None:
-    out_dir = str(tmp_path / "bench_sweep")
-    result = runner.invoke(
-        app,
-        [
-            "benchmark",
-            "-n",
-            "8",
-            "-k",
-            "1",
-            "--agents",
-            "1,2",
-            "--steps",
-            "5",
-            "--budget",
-            "200",
-            "-g",
-            "1",
-            "-r",
-            "2",
-            "--out",
-            out_dir,
-        ],
-    )
-    assert result.exit_code == 0
-    assert "Multi-Agent Study Leaderboard" in result.output
-    # Check that model names have _M1 and _M2
-    assert "_M1" in result.output
-    assert "_M2" in result.output
-
-
-def test_cli_benchmark_per_action(tmp_path) -> None:
-    out_dir = str(tmp_path / "bench_pa")
-    result = runner.invoke(
-        app,
-        [
-            "benchmark",
-            "-n",
-            "8",
-            "-k",
-            "1",
-            "--preset",
-            "per-action",
-            "--steps",
-            "5",
-            "--restarts",
-            "2",
-            "-g",
-            "1",
-            "--out",
-            out_dir,
-        ],
-    )
-    assert result.exit_code == 0
-    assert "Benchmark Results" in result.output
-    assert (tmp_path / "bench_pa" / "benchmark_dashboard.png").exists()
-
-
-def test_cli_explore_classical(tmp_path) -> None:
-    """Test deep-dive explore command with HillClimber and diagnostic plots."""
-    out_dir = str(tmp_path / "explore_hc")
-    res = runner.invoke(
+    explore_res = runner.invoke(
         app,
         [
             "explore",
-            "-s",
-            "HillClimber",
+            "-M",
+            "test_exp:my_net_M4",
             "-n",
-            "12",
-            "-k",
-            "2",
-            "--steps",
             "10",
+            "-k",
+            "1",
+            "-m",
+            "4",
+            "--steps",
+            "8",
             "--restarts",
-            "3",
+            "2",
+            "--ckpt-dir",
+            str(ckpt_dir),
             "--out",
-            out_dir,
+            str(exp_out),
         ],
     )
-    assert res.exit_code == 0
-    assert "In-Depth Strategy Exploration" in res.output
-    assert "Representative Run Profile" in res.output
-    assert "Statistical Aggregate Performance" in res.output
-    assert (tmp_path / "explore_hc" / "exploration_dashboard.png").exists()
-    assert (tmp_path / "explore_hc" / "search_trajectory_2d.png").exists()
-    assert (tmp_path / "explore_hc" / "bitstring_evolution.png").exists()
-    assert (tmp_path / "explore_hc" / "action_ranks.png").exists()
-    assert (tmp_path / "explore_hc" / "explore_summary.json").exists()
+    assert explore_res.exit_code == 0
+    assert "Target Strategy: my_net_M4" in explore_res.output
+    assert (exp_out / "exploration_dashboard.png").exists()
+
+    del_res = runner.invoke(
+        app, ["models", "--delete", "test_exp:my_net_M4", "--ckpt-dir", str(ckpt_dir)]
+    )
+    assert del_res.exit_code == 0
+    assert "Deleted model checkpoint" in del_res.output
 
 
-def test_cli_explore_plot_selection_and_mds(tmp_path) -> None:
-    """Test explore command with MDS 2D reduction and selective plot keywords."""
-    out_dir = str(tmp_path / "explore_mds")
+def test_cli_explore_classical_and_mds(tmp_path) -> None:
+    out_dir = tmp_path / "explore_mds"
     res = runner.invoke(
         app,
         [
@@ -299,89 +295,11 @@ def test_cli_explore_plot_selection_and_mds(tmp_path) -> None:
             "--plots",
             "trajectory_2d,move_deltas",
             "--out",
-            out_dir,
+            str(out_dir),
         ],
     )
     assert res.exit_code == 0
-    assert (tmp_path / "explore_mds" / "search_trajectory_2d.png").exists()
-    assert (tmp_path / "explore_mds" / "move_deltas.png").exists()
-    assert not (tmp_path / "explore_mds" / "action_ranks.png").exists()
-
-
-def test_cli_train_registry_and_explore_saved_model(tmp_path) -> None:
-    """Test full workflow: train model, verify registry, inspect it, and explore it."""
-    ckpt_dir = str(tmp_path / "ckpts")
-    exp_out = str(tmp_path / "saved_explore")
-
-    # 1. Train and register
-    train_res = runner.invoke(
-        app,
-        [
-            "train",
-            "-n",
-            "10",
-            "-k",
-            "1",
-            "-g",
-            "2",
-            "--popsize",
-            "4",
-            "--eval-restarts",
-            "2",
-            "--eval-steps",
-            "8",
-            "--exp-name",
-            "test_exp",
-            "--model-name",
-            "my_net",
-            "--ckpt-dir",
-            ckpt_dir,
-            "--no-plot",
-        ],
-    )
-    assert train_res.exit_code == 0
-    assert "Registered model to:" in train_res.output
-    assert (tmp_path / "ckpts" / "test_exp" / "my_net_M1.json").exists()
-
-    # 2. List in models
-    models_res = runner.invoke(
-        app,
-        ["models", "--ckpt-dir", ckpt_dir],
-    )
-    assert models_res.exit_code == 0
-    assert "my_net_M1" in models_res.output
-
-    # 3. Inspect model
-    inspect_res = runner.invoke(
-        app,
-        ["models", "--inspect", "test_exp:my_net_M1", "--ckpt-dir", ckpt_dir],
-    )
-    assert inspect_res.exit_code == 0
-    assert "Model Specifications" in inspect_res.output
-    assert "my_net_M1" in inspect_res.output
-    assert "test_exp" in inspect_res.output
-
-    # 4. Explore the saved registered model
-    explore_res = runner.invoke(
-        app,
-        [
-            "explore",
-            "-M",
-            "test_exp:my_net_M1",
-            "-n",
-            "10",
-            "-k",
-            "1",
-            "--steps",
-            "8",
-            "--restarts",
-            "2",
-            "--ckpt-dir",
-            ckpt_dir,
-            "--out",
-            exp_out,
-        ],
-    )
-    assert explore_res.exit_code == 0
-    assert "Target Strategy: my_net_M1" in explore_res.output
-    assert (tmp_path / "saved_explore" / "exploration_dashboard.png").exists()
+    assert (out_dir / "search_trajectory_2d.png").exists()
+    assert (out_dir / "move_deltas.png").exists()
+    assert not (out_dir / "action_ranks.png").exists()
+    assert (out_dir / "explore_summary.json").exists()

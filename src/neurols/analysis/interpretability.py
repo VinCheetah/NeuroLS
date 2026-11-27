@@ -1,7 +1,7 @@
 """Interpretability, diagnostic, and inspection tools for Neural Local Search policies.
 
 Provides utilities to understand what features (delta fitness, agent distance,
-group consensus, stagnation) the neural network utilizes to choose its search transitions,
+group barycentre, stagnation) the neural network utilizes to choose its search transitions,
 interactively test single inputs, compute sensitivity curves, and evaluate in real NK conditions.
 """
 
@@ -19,14 +19,14 @@ import torch.nn.functional as F
 from neurols.core.group import GroupConfig, GroupContext, GroupMetrics
 from neurols.core.problem import BatchedProblem
 from neurols.problems.nk_landscape import NKLandscape
-from neurols.strategies.neural.features import (
-    FEATURE_CANONICAL,
-    FEATURE_REGISTRY,
-    EvaluationMode,
-)
+from neurols.strategies.neural.features import FEATURE_REGISTRY
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
-from neurols.strategies.neural.policy import LinearScorer
-from neurols.training.registry import ModelManifest, load_model_checkpoint
+from neurols.strategies.neural.policy import InvariantNNet, LinearScorer
+from neurols.training.registry import (
+    DEFAULT_CHECKPOINT_ROOT,
+    ModelManifest,
+    load_model_checkpoint,
+)
 
 # ============================================================================
 # 1. Feature Inspection Metadata & Bounds
@@ -64,7 +64,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
             base_name = prefix
             break
 
-    canonical = FEATURE_CANONICAL.get(base_name, base_name)
+    canonical = base_name
     desc = FEATURE_REGISTRY.get(canonical)
 
     category: Literal["action", "agent", "context"] = desc.category if desc else "action"
@@ -72,7 +72,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
     formula: str = desc.formula if desc else channel_name
 
     # Determine domain bounds, step, and defaults based on canonical feature semantics
-    if canonical in ("delta", "delta_fitness"):
+    if canonical == "delta":
         return FeatureInspectionInfo(
             name=channel_name,
             canonical_name=canonical,
@@ -128,7 +128,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
             is_binary=False,
             is_discrete=False,
         )
-    elif canonical in ("current_locus", "current_bit", "best_locus"):
+    elif canonical in ("current_locus", "best_locus"):
         return FeatureInspectionInfo(
             name=channel_name,
             canonical_name=canonical,
@@ -156,7 +156,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
             is_binary=False,
             is_discrete=False,
         )
-    elif canonical in ("current_fitness", "fitness", "peer_scores"):
+    elif canonical in ("current_fitness", "peer_scores"):
         return FeatureInspectionInfo(
             name=channel_name,
             canonical_name=canonical,
@@ -252,7 +252,7 @@ def sample_feature_value(channel_name: str, seed: int | None = None) -> float:
         return float(rng.choice([0.0, 1.0]))
     if info.is_discrete:
         return float(rng.choice([-1.0, 1.0]))
-    if info.canonical_name in ("delta", "delta_fitness"):
+    if info.canonical_name == "delta":
         # Roughly normal around 0 with realistic spread
         val = rng.gauss(0.0, 0.15)
         return float(np.clip(round(val, 4), info.min_val, info.max_val))
@@ -336,22 +336,20 @@ class ModelInspector:
         self.feature_infos: list[FeatureInspectionInfo] = [
             get_feature_metadata(name, self.n_agents) for name in self.feature_names
         ]
-        self.is_per_action: bool = strategy.eval_mode == EvaluationMode.PER_ACTION
+        self.is_joint: bool = isinstance(strategy.policy, InvariantNNet)
         self.is_linear: bool = isinstance(strategy.policy, LinearScorer)
 
     @classmethod
     def from_checkpoint(
         cls,
         query_or_path: str | Path,
-        base_dir: str | Path = "checkpoints",
-        override_n_actions: int | None = None,
+        base_dir: str | Path = DEFAULT_CHECKPOINT_ROOT,
         override_n_agents: int | None = None,
     ) -> ModelInspector:
         """Instantiate an inspector from a saved JSON checkpoint."""
         strategy, manifest = load_model_checkpoint(
             query_or_path=query_or_path,
             base_dir=base_dir,
-            override_n_actions=override_n_actions,
             override_n_agents=override_n_agents,
         )
         return cls(strategy=strategy, manifest=manifest, n_agents=override_n_agents)
@@ -409,27 +407,13 @@ class ModelInspector:
                 score += contrib
         else:
             with torch.no_grad():
-                if self.is_per_action:
-                    out = self.strategy.policy(feat_tensor)  # (1, 1)
-                    score = float(out[0, 0].item())
-                else:
-                    # For all-actions networks, candidate actions are evaluated in neighborhood of size N.
-                    # We broadcast this feature vector across N actions to obtain a representative score.
-                    N = max(self.strategy.n_actions, 1)
-                    feat_rep = feat_tensor.repeat(1, N, 1)
-                    out = self.strategy.policy(feat_rep)  # (1, N)
-                    score = float(out[0, 0].item())
+                out = self.strategy.policy(feat_tensor)  # (1, 1)
+                score = float(out[0, 0].item())
 
         # 2. Gradient-based sensitivity computation via autograd
         feat_for_grad = feat_tensor.clone().detach().requires_grad_(True)
-        if self.is_per_action:
-            out_grad = self.strategy.policy(feat_for_grad)
-            scalar_loss = out_grad[0, 0]
-        else:
-            N = max(self.strategy.n_actions, 1)
-            feat_rep = feat_for_grad.repeat(1, N, 1)
-            out_grad = self.strategy.policy(feat_rep)
-            scalar_loss = out_grad[0, 0]
+        out_grad = self.strategy.policy(feat_for_grad)
+        scalar_loss = out_grad[0, 0]
 
         scalar_loss.backward()
         grads = feat_for_grad.grad[0, 0].detach().cpu().numpy()  # (F,)
@@ -693,20 +677,8 @@ class RealNKSession:
 
         # Model forward pass
         with torch.no_grad():
-            if self.strategy.eval_mode == EvaluationMode.ALL_ACTIONS:
-                _, sort_indices = torch.sort(deltas, dim=-1, descending=True)
-                gather_idx = sort_indices.unsqueeze(-1).expand(
-                    self.n_agents, self.n, features.shape[-1]
-                )
-                features_sorted = torch.gather(features, dim=1, index=gather_idx)
-                sorted_logits = self.strategy.policy(features_sorted)
-                logits = torch.empty_like(sorted_logits).scatter_(
-                    dim=-1, index=sort_indices, src=sorted_logits
-                )
-            else:
-                logits = self.strategy.policy(features)  # (M, N)
-
-            probs = F.softmax(logits / max(self.strategy.temperature, 1e-4), dim=-1)
+            logits = self.strategy.policy(features)  # (M, N)
+            probs = F.softmax(logits, dim=-1)
             chosen_argmax = torch.argmax(logits, dim=-1)  # (M,)
 
         feature_names = self.strategy.feature_config.get_feature_names(self.n_agents)
@@ -786,6 +758,9 @@ class RealNKSession:
 
         self.step_count += 1
         curr_fit = self.problem.evaluate(self.states)
+        improved = curr_fit > self.best_fitness
+        self.best_fitness[improved] = curr_fit[improved]
+        self.best_states[improved] = self.states[improved]
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -817,6 +792,9 @@ class RealNKSession:
 
         self.step_count += 1
         curr_fit = self.problem.evaluate(self.states)
+        improved = curr_fit > self.best_fitness
+        self.best_fitness[improved] = curr_fit[improved]
+        self.best_states[improved] = self.states[improved]
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -847,6 +825,9 @@ class RealNKSession:
 
         self.step_count += 1
         curr_fit = self.problem.evaluate(self.states)
+        improved = curr_fit > self.best_fitness
+        self.best_fitness[improved] = curr_fit[improved]
+        self.best_states[improved] = self.states[improved]
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -880,7 +861,7 @@ class RealNKSession:
 
 
 # ============================================================================
-# 4. Backward-Compatible Functions
+# 4. Standalone Diagnostic Helpers
 # ============================================================================
 
 
@@ -910,7 +891,7 @@ def explain_decision(
     )
     logits = move_res.logits[0].detach().cpu().numpy() if move_res.logits is not None else None
 
-    feature_names = strategy.feature_config.feature_names
+    feature_names = strategy.feature_config.get_feature_names(strategy.n_agents)
     chosen_features = (
         move_res.metadata["features"][0, chosen_idx].detach().cpu().numpy()
         if "features" in move_res.metadata
@@ -940,9 +921,10 @@ def compute_feature_sensitivities(
     """Compute average gradient-based saliency / sensitivity of each input feature."""
     deltas = problem.get_neighborhood_deltas(states)
     curr_fit = problem.evaluate(states)
+    feat_names = strategy.feature_config.get_feature_names(strategy.n_agents)
 
     if isinstance(strategy.policy, LinearScorer):
-        w_dict = strategy.policy.get_feature_weights(strategy.feature_config.feature_names)
+        w_dict = strategy.policy.get_feature_weights(feat_names)
         return {k: abs(v) for k, v in w_dict.items()}
 
     features = strategy.extractor.extract(
@@ -950,6 +932,7 @@ def compute_feature_sensitivities(
         deltas=deltas,
         current_fitness=curr_fit,
         best_fitness=curr_fit,
+        group_ctx=None,
         group_metrics=None,
         step=0,
         max_steps=100,
@@ -962,5 +945,4 @@ def compute_feature_sensitivities(
     loss.backward()
 
     grads = features.grad.abs().mean(dim=(0, 1)).detach().cpu().numpy()
-    feat_names = strategy.feature_config.feature_names
     return {name: float(g) for name, g in zip(feat_names, grads, strict=False)}

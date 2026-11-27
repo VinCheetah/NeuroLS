@@ -8,72 +8,32 @@ ordered peer dynamics, barycentre statistics, and diversity tracking.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
 from neurols.types import DeviceType
 
 
-@dataclass
+@dataclass(frozen=True)
 class GroupConfig:
-    """Configuration governing information sharing among agents within a group.
+    """Configuration governing multi-agent groups and information sharing.
 
     Attributes:
         n_agents: Number of agents in each group (M >= 1). If 1, runs in single-agent mode.
-        share_distances: Whether agents have access to peer distance metrics.
-        share_distance_mean: Whether agents have access to the mean distance to peers.
-        share_delta_scores: Whether agents have access to peer fitness scores and deltas to group best.
-        share_delta_mean_score: Whether agents have access to the mean delta score of the group.
-        share_ranks: Whether agents have access to their fitness ranking within the group.
-        share_approachs: Whether agents know if action `i` reduces distance to peers.
-        share_mean_variable: Whether agents know the mean variable / locus of the group.
-        share_best_variable: Whether agents know the variable / locus of the best agent.
+        share_info: Whether agents within a group share peer states, distances, ranks, and scores.
     """
 
     n_agents: int = 1
-    share_distances: bool = True
-    share_distance_mean: bool = True
-    share_delta_scores: bool = True
-    share_delta_mean_score: bool = True
-    share_ranks: bool = True
-    share_approachs: bool = True
-    share_mean_variable: bool = True
-    share_best_variable: bool = True
-
-    # Backwards-compatible aliases
-    share_distance: bool | None = None
-    share_scores: bool | None = None
-    share_consensus: bool | None = None
-    share_group_best: bool | None = None
+    share_info: bool = True
 
     def __post_init__(self) -> None:
-        if self.share_distance is not None:
-            object.__setattr__(self, "share_distances", self.share_distance)
-            object.__setattr__(self, "share_distance_mean", self.share_distance)
-        if self.share_scores is not None:
-            object.__setattr__(self, "share_delta_scores", self.share_scores)
-            object.__setattr__(self, "share_delta_mean_score", self.share_scores)
-        if self.share_consensus is not None:
-            object.__setattr__(self, "share_mean_variable", self.share_consensus)
-        if self.share_group_best is not None:
-            object.__setattr__(self, "share_best_variable", self.share_group_best)
+        if self.n_agents < 1:
+            raise ValueError(f"n_agents must be >= 1, got {self.n_agents}")
 
     @property
     def is_multi_agent(self) -> bool:
         """True if more than 1 agent operates per group."""
         return self.n_agents > 1
-
-    def __getattr__(self, name: str) -> Any:
-        if name == "share_distance":
-            return self.share_distances
-        if name == "share_scores":
-            return self.share_delta_scores
-        if name == "share_consensus":
-            return self.share_mean_variable
-        if name == "share_group_best":
-            return self.share_best_variable
-        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
 class GroupContext:
@@ -315,25 +275,3 @@ class GroupMetrics:
     ordered_peer_scores: torch.Tensor
     ordered_peer_delta_scores: torch.Tensor
     current_best_agent_states: torch.Tensor
-
-    def extract_agent_features(self, config: GroupConfig) -> torch.Tensor:
-        """Extract a structured feature tensor per agent based on active sharing permissions.
-
-        Returns:
-            Tensor of shape (B, num_active_features).
-        """
-        features: list[torch.Tensor] = []
-        B = self.mean_peer_distance.shape[0]
-
-        if config.share_ranks:
-            features.append(self.ranks.unsqueeze(1))
-        if config.share_delta_scores:
-            features.append(self.fitness_diff_to_group_best.unsqueeze(1))
-        if config.share_distances:
-            features.append(self.mean_peer_distance.unsqueeze(1))
-            features.append(self.min_peer_distance.unsqueeze(1))
-
-        if not features:
-            return torch.zeros((B, 1), device=self.mean_peer_distance.device)
-
-        return torch.cat(features, dim=-1)

@@ -29,7 +29,7 @@ class NKLandscape(BatchedProblem):
         self,
         n: int,
         k: int,
-        interaction_type: NeighborhoodType | str = NeighborhoodType.ADJACENT,
+        interaction_type: NeighborhoodType | str = NeighborhoodType.RANDOM,
         tables: torch.Tensor | None = None,
         interactions: torch.Tensor | None = None,
         seed: SeedType = None,
@@ -95,10 +95,6 @@ class NKLandscape(BatchedProblem):
         powers = 1 << torch.arange(k, -1, -1, device=self.device, dtype=torch.int64)
         self._powers = powers.unsqueeze(-1)  # shape (K+1, 1)
 
-        # Precompute reverse dependencies for fast incremental delta updates:
-        # For each bit j in [0, N-1], which functions i depend on it, and at what bit position?
-        self._reverse_deps = self._build_reverse_dependencies()
-
     @property
     def dimension(self) -> int:
         """Dimensionality N (number of bits)."""
@@ -161,22 +157,6 @@ class NKLandscape(BatchedProblem):
                     interactions[i, 1:] = torch.tensor(selected, dtype=torch.int64)
 
         return interactions
-
-    def _build_reverse_dependencies(self) -> list[list[tuple[int, int, int]]]:
-        """Precomputes reverse lookup for each bit j.
-
-        Returns a list of length N, where entry j contains a list of tuples:
-        (func_i, bit_position_in_func, bit_weight)
-        where bit_weight = 2^(K - bit_position).
-        """
-        interactions_cpu = self._interactions.cpu()
-        deps: list[list[tuple[int, int, int]]] = [[] for _ in range(self.n)]
-        for i in range(self.n):
-            for pos in range(self.k + 1):
-                j = int(interactions_cpu[i, pos].item())
-                weight = 1 << (self.k - pos)
-                deps[j].append((i, pos, weight))
-        return deps
 
     def sample_initial_states(
         self,

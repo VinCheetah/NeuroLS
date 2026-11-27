@@ -1,41 +1,19 @@
 """Feature extraction and specification DSL for Neural Local Search.
 
 Translates problem states, candidate move deltas, multi-agent group metrics, and
-action-specific peer distance transitions into structured tensor representations,
-with explicit support for both:
-1. Per-Action Evaluation: scoring each move independently with action-level signals
-   and group context.
-2. All-Actions Joint Evaluation: scoring the entire neighborhood at once (either via
-   permutation-equivariant DeepSets architectures or dense neighborhood networks).
+action-specific peer distance transitions into structured tensor representations
+of shape (B, N, num_features).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Literal
 
 import torch
 
 from neurols.core.group import GroupContext, GroupMetrics
-
-
-class EvaluationMode(StrEnum):
-    """Decision evaluation paradigm."""
-
-    PER_ACTION = "per_action"
-    ALL_ACTIONS = "all_actions"
-
-
-class FeatureAblationLevel(StrEnum):
-    """Standardized feature ablation tiers for backward compatibility and quick benchmarks."""
-
-    DELTA_ONLY = "delta_only"
-    RANKED_DELTA_ONLY = "ranked_delta_only"
-    DELTA_AND_PEERS = "delta_and_peers"
-    DELTA_PEERS_RANK = "delta_peers_rank"
-    FULL = "full"
 
 
 def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
@@ -67,9 +45,23 @@ def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
         rank / pos_denom,
     )
 
-    _, sorted_action = delta_fitness.sort(dim=-1, descending=False)
-    ranked_delta = torch.zeros_like(delta_fitness)
-    ranked_delta.scatter_(1, sorted_action, normalized_rank)
+    sorted_vals, sorted_action = delta_fitness.sort(dim=-1, descending=False)
+    ranked_delta = torch.zeros((B, N), dtype=torch.float32, device=device)
+
+    if N > 1 and (sorted_vals[:, 1:] == sorted_vals[:, :-1]).any():
+        # Average ranks across tied delta values to preserve permutation equivariance
+        row_ranks = normalized_rank.clone()
+        for b in range(B):
+            if (sorted_vals[b, 1:] == sorted_vals[b, :-1]).any():
+                _, inv, counts = torch.unique_consecutive(
+                    sorted_vals[b], return_inverse=True, return_counts=True
+                )
+                sums = torch.zeros(counts.shape[0], dtype=torch.float32, device=device)
+                sums.scatter_add_(0, inv, normalized_rank[b])
+                row_ranks[b] = (sums / counts.float())[inv]
+        ranked_delta.scatter_(1, sorted_action, row_ranks)
+    else:
+        ranked_delta.scatter_(1, sorted_action, normalized_rank)
     return ranked_delta
 
 
@@ -88,26 +80,11 @@ def compute_action_peer_deltas(
 
     Peers are canonically ordered by descending current fitness (best peer first) to provide
     a consistent, permutation-invariant semantic representation.
-
-    Args:
-        states: Current states tensor, shape (B, N).
-        group_ctx: Multi-agent group context.
-        sort_peers: Whether to ensure peers are ordered by fitness.
-        group_metrics: Precomputed GroupMetrics (optional, for speed).
-        current_fitness: Current fitness tensor of agents, shape (B,).
-
-    Returns:
-        peer_deltas: Tensor of shape (B, N, max(M-1, 1)) in {-1.0, +1.0}.
-        net_peer_delta: Tensor of shape (B, N, 1) in [-1.0, +1.0] (mean change across peers).
     """
     B, N = states.shape
     device = states.device
 
-    if (
-        group_ctx is None
-        or group_ctx.n_agents <= 1
-        or (group_ctx.config is not None and not group_ctx.config.share_distances)
-    ):
+    if group_ctx is None or group_ctx.n_agents <= 1 or not group_ctx.config.share_info:
         n_peers = max(group_ctx.n_agents - 1 if group_ctx is not None else 1, 1)
         zeros_peers = torch.zeros((B, N, n_peers), device=device, dtype=torch.float32)
         zeros_net = torch.zeros((B, N, 1), device=device, dtype=torch.float32)
@@ -123,37 +100,30 @@ def compute_action_peer_deltas(
     if group_metrics is not None and group_metrics.ordered_peer_indices.shape[-1] == M - 1:
         ordered_peer_idx = group_metrics.ordered_peer_indices.view(G, M, M - 1)
     elif current_fitness is not None and sort_peers:
-        # Canonical ordering: sort peers by descending current fitness
         fitness_grouped = current_fitness.view(G, M)
         peer_fit_matrix = fitness_grouped.unsqueeze(1).expand(G, M, M).clone()
         peer_fit_masked = peer_fit_matrix.masked_fill(eye, -float("inf"))
         _, sorted_peer_idx = peer_fit_masked.sort(dim=-1, descending=True)
         ordered_peer_idx = sorted_peer_idx[:, :, : M - 1]
     else:
-        # Default fallback: mask self on diagonal
         ordered_peer_idx = (
             torch.arange(M, device=device).expand(G, M, M).masked_select(~eye).view(G, M, M - 1)
         )
 
-    # Gather ordered peer states: shape (G, M, M - 1, D)
     gather_idx = ordered_peer_idx.unsqueeze(-1).expand(G, M, M - 1, D)
     ordered_peer_states = torch.gather(
         states_grouped.unsqueeze(1).expand(G, M, M, D), dim=2, index=gather_idx
     )
 
-    # diff is True if x_self[j] != x_peer[j] -> flip reduces distance (-1)
     diff = states_grouped.unsqueeze(2) != ordered_peer_states  # (G, M, M - 1, D)
     peer_deltas_raw = torch.where(diff, -1.0, 1.0)  # (G, M, M - 1, D)
 
-    # Permute to (G, M, D, M - 1) and reshape to (B, N, M - 1)
     peer_deltas = peer_deltas_raw.permute(0, 1, 3, 2).reshape(B, N, M - 1)
 
-    # When no explicit fitness or metric ordering is supplied, sort deltas directly
     if group_metrics is None and current_fitness is None and sort_peers and (M - 1) > 1:
         peer_deltas, _ = peer_deltas.sort(dim=-1, descending=False)
 
-    net_peer_delta = peer_deltas.mean(dim=-1, keepdim=True)  # (B, N, 1)
-
+    net_peer_delta = peer_deltas.mean(dim=-1, keepdim=True)
     return peer_deltas, net_peer_delta
 
 
@@ -179,21 +149,12 @@ class FeatureDescriptor:
         return self.dim_fn(n_agents)
 
 
-# Complete registry of all supported features
 FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
     # --- Action-Specific Features ---
     "delta": FeatureDescriptor(
         name="delta",
         category="action",
         description="Raw fitness change delta_f(x, j) for flipping candidate bit j",
-        formula="f(x ^ e_j) - f(x)",
-        is_multi_agent=False,
-        dim_fn=lambda m: 1,
-    ),
-    "delta_fitness": FeatureDescriptor(
-        name="delta_fitness",
-        category="action",
-        description="Alias for delta (raw fitness change for candidate bit flip)",
         formula="f(x ^ e_j) - f(x)",
         is_multi_agent=False,
         dim_fn=lambda m: 1,
@@ -254,15 +215,7 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
         is_multi_agent=False,
         dim_fn=lambda m: 1,
     ),
-    "current_bit": FeatureDescriptor(
-        name="current_bit",
-        category="action",
-        description="Alias for current_locus",
-        formula="x_i[j]",
-        is_multi_agent=False,
-        dim_fn=lambda m: 1,
-    ),
-    # --- Agent / Group-Level Features (Valable pour les deux) ---
+    # --- Agent / Group-Level Features ---
     "current_fitness": FeatureDescriptor(
         name="current_fitness",
         category="agent",
@@ -271,18 +224,10 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
         is_multi_agent=False,
         dim_fn=lambda m: 1,
     ),
-    "fitness": FeatureDescriptor(
-        name="fitness",
-        category="agent",
-        description="Alias for current_fitness",
-        formula="f(x_i)",
-        is_multi_agent=False,
-        dim_fn=lambda m: 1,
-    ),
     "dist_group_barycentre": FeatureDescriptor(
         name="dist_group_barycentre",
         category="agent",
-        description="Normalized Hamming / L1 distance to group barycentre (centroid) in [0, 1]",
+        description="Normalized Hamming / L1 distance to group barycentre in [0, 1]",
         formula="(1 / N) * sum_j |x_i[j] - x_group_mean[j]|",
         is_multi_agent=True,
         dim_fn=lambda m: 1 if m > 1 else 0,
@@ -290,7 +235,7 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
     "dist_others_barycentre": FeatureDescriptor(
         name="dist_others_barycentre",
         category="agent",
-        description="Normalized Hamming distance to barycentre of others (mean peer distance / N) in [0, 1]",
+        description="Normalized Hamming distance to barycentre of peers in [0, 1]",
         formula="(1 / N) * sum_j |x_i[j] - x_peers_mean[j]|",
         is_multi_agent=True,
         dim_fn=lambda m: 1 if m > 1 else 0,
@@ -362,24 +307,9 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
     ),
 }
 
-# Synonyms and Canonical Mapping
-FEATURE_CANONICAL: dict[str, str] = {
-    "delta_fitness": "delta",
-    "current_bit": "current_locus",
-    "fitness": "current_fitness",
-    "rank": "normalized_rank",
-    "group_rank": "normalized_rank",
-    "barycentre_group": "dist_group_barycentre",
-    "barycentre_others": "dist_others_barycentre",
-    "mean_peer_dist": "dist_others_barycentre",
-    "peer_deltas_fitness_ordered": "peer_deltas",
-}
-
-# Group Keywords
 FEATURE_GROUPS: dict[str, list[str]] = {
+    "minimal": ["delta"],
     "basic": ["delta", "ranked_delta"],
-    "basic_action": ["delta", "ranked_delta"],
-    "action_basic": ["delta", "ranked_delta"],
     "group_action": ["peer_deltas", "net_peer_delta", "group_mean_locus", "best_locus"],
     "action_all": [
         "delta",
@@ -393,29 +323,7 @@ FEATURE_GROUPS: dict[str, list[str]] = {
     ],
     "scores": ["current_fitness", "delta_mean_score", "peer_delta_scores", "normalized_rank"],
     "distances": ["dist_group_barycentre", "dist_others_barycentre", "peer_distances"],
-    "group_agent": [
-        "current_fitness",
-        "dist_group_barycentre",
-        "dist_others_barycentre",
-        "peer_distances",
-        "delta_mean_score",
-        "peer_delta_scores",
-        "normalized_rank",
-    ],
     "group": [
-        "peer_deltas",
-        "net_peer_delta",
-        "group_mean_locus",
-        "best_locus",
-        "current_fitness",
-        "dist_group_barycentre",
-        "dist_others_barycentre",
-        "peer_distances",
-        "delta_mean_score",
-        "peer_delta_scores",
-        "normalized_rank",
-    ],
-    "group_all": [
         "peer_deltas",
         "net_peer_delta",
         "group_mean_locus",
@@ -431,7 +339,6 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "normalized_rank",
     ],
     "context": ["fitness_gap_to_best", "step_progress", "stagnation_ratio"],
-    "minimal": ["delta"],
     "default": [
         "delta",
         "ranked_delta",
@@ -440,54 +347,22 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "dist_others_barycentre",
         "normalized_rank",
     ],
-    "all": [
-        "delta",
-        "ranked_delta",
-        "peer_deltas",
-        "net_peer_delta",
-        "group_mean_locus",
-        "peers_mean_locus",
-        "best_locus",
-        "current_locus",
-        "current_fitness",
-        "dist_group_barycentre",
-        "dist_others_barycentre",
-        "peer_distances",
-        "delta_mean_score",
-        "peer_scores",
-        "peer_delta_scores",
-        "normalized_rank",
-        "fitness_gap_to_best",
-        "step_progress",
-        "stagnation_ratio",
-    ],
+    "all": list(FEATURE_REGISTRY.keys()),
 }
 
 
-def resolve_feature_names(
-    spec: str | list[str] | None,
-    mode: EvaluationMode | str = EvaluationMode.PER_ACTION,
-) -> list[str]:
-    """Parse a flexible feature specification string or list into canonical feature names.
+def resolve_feature_names(spec: str | list[str] | None) -> list[str]:
+    """Parse a feature specification string or list into canonical feature names.
 
     Supports:
-    - Group keywords prefixed with '@' (e.g. '@action_basic', '@scores', '@all')
+    - Group keywords prefixed with '@' (e.g. '@basic', '@scores', '@all')
     - Comma-separated names: "delta,ranked_delta,best_locus"
     - Exclusions with '-': "@all,-current_locus,-peer_scores"
-    - Automatic canonical alias resolution.
-
-    Args:
-        spec: Feature string or list of tokens.
-        mode: Target evaluation mode ('per_action' or 'all_actions').
-
-    Returns:
-        List of unique canonical feature names in deterministic order.
     """
     if spec is None or (isinstance(spec, str) and not spec.strip()):
         return list(FEATURE_GROUPS["default"])
 
     if isinstance(spec, str):
-        # Split by comma or semicolon
         tokens = [t.strip() for t in spec.replace(";", ",").split(",") if t.strip()]
     else:
         tokens = [str(t).strip() for t in spec if str(t).strip()]
@@ -502,10 +377,8 @@ def resolve_feature_names(
             is_exclude = True
             token_clean = token_clean.lstrip("-").removeprefix("no-")
 
-        # Strip optional @ prefix
         key = token_clean.lstrip("@")
 
-        # Check if group keyword
         if key in FEATURE_GROUPS:
             items = FEATURE_GROUPS[key]
             if is_exclude:
@@ -515,84 +388,46 @@ def resolve_feature_names(
                     if item not in included:
                         included.append(item)
         else:
-            # Map canonical name
-            canonical = FEATURE_CANONICAL.get(key, key)
-            if canonical not in FEATURE_REGISTRY:
+            if key not in FEATURE_REGISTRY:
                 raise ValueError(
                     f"Unknown feature or keyword '{token}'. "
                     f"Available features: {list(FEATURE_REGISTRY.keys())}, "
                     f"Available groups: {['@' + g for g in FEATURE_GROUPS.keys()]}"
                 )
             if is_exclude:
-                excluded.add(canonical)
-            else:
-                if canonical not in included:
-                    included.append(canonical)
+                excluded.add(key)
+            elif key not in included:
+                included.append(key)
 
     final_features = [f for f in included if f not in excluded]
-    if not final_features:
-        final_features = ["delta"]
-
-    return final_features
+    return final_features if final_features else ["delta"]
 
 
 # ============================================================================
-# Feature Configuration Dataclass
+# Feature Configuration & Extractor
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class FeatureConfig:
-    """Configures which feature channels are extracted for neural policies.
-
-    Attributes:
-        features: Resolved list of canonical feature names.
-        mode: Evaluation mode ('per_action' or 'all_actions').
-        ablation_level: Ablation tier for backward compatibility.
-    """
+    """Configures which feature channels are extracted for neural policies."""
 
     features: list[str] = field(default_factory=lambda: list(FEATURE_GROUPS["default"]))
-    mode: EvaluationMode | str = EvaluationMode.PER_ACTION
-    ablation_level: FeatureAblationLevel | str = FeatureAblationLevel.FULL
 
     @classmethod
-    def from_specs(
-        cls,
-        spec: str | list[str] | None = None,
-        mode: EvaluationMode | str = EvaluationMode.PER_ACTION,
-    ) -> FeatureConfig:
+    def from_specs(cls, spec: str | list[str] | None = None) -> FeatureConfig:
         """Create FeatureConfig by parsing a user-defined feature string or keyword list."""
-        resolved = resolve_feature_names(spec, mode=mode)
-        return cls(features=resolved, mode=EvaluationMode(mode))
+        return cls(features=resolve_feature_names(spec))
 
-    @classmethod
-    def from_ablation_level(
-        cls,
-        level: FeatureAblationLevel | str,
-        n_agents: int = 1,
-        mode: EvaluationMode | str = EvaluationMode.PER_ACTION,
-    ) -> FeatureConfig:
-        """Factory creating standardized ablation configurations for backward compatibility."""
-        lvl = FeatureAblationLevel(level)
-        if lvl == FeatureAblationLevel.DELTA_ONLY:
-            feats = ["delta"]
-        elif lvl == FeatureAblationLevel.RANKED_DELTA_ONLY:
-            feats = ["ranked_delta"]
-        elif lvl == FeatureAblationLevel.DELTA_AND_PEERS:
-            feats = ["delta", "peer_deltas", "net_peer_delta"] if n_agents > 1 else ["delta"]
-        elif lvl == FeatureAblationLevel.DELTA_PEERS_RANK:
-            feats = (
-                ["delta", "ranked_delta", "peer_deltas", "net_peer_delta", "normalized_rank"]
-                if n_agents > 1
-                else ["delta", "ranked_delta"]
-            )
-        else:  # FULL
-            feats = list(FEATURE_GROUPS["default"])
-
-        return cls(features=feats, mode=EvaluationMode(mode), ablation_level=lvl)
+    @property
+    def uses_group_information(self) -> bool:
+        """Whether any configured feature uses multi-agent group metrics."""
+        return any(
+            FEATURE_REGISTRY[f].is_multi_agent for f in self.features if f in FEATURE_REGISTRY
+        )
 
     def get_feature_names(self, n_agents: int = 1) -> list[str]:
-        """Ordered list of human-readable feature channel names given agent count."""
+        """Ordered list of expanded feature channel names given agent count."""
         names: list[str] = []
         for feat in self.features:
             desc = FEATURE_REGISTRY.get(feat)
@@ -601,7 +436,7 @@ class FeatureConfig:
             dim = desc.get_dimension(n_agents)
             if dim == 0:
                 continue
-            elif dim == 1:
+            if dim == 1:
                 names.append(feat)
             else:
                 for k in range(dim):
@@ -612,63 +447,9 @@ class FeatureConfig:
         """Total number of scalar feature values per action given agent count."""
         return len(self.get_feature_names(n_agents))
 
-    # Compatibility properties with previous FeatureConfig
-    @property
-    def feature_names(self) -> list[str]:
-        return self.get_feature_names(n_agents=1)
-
-    @property
-    def num_features(self) -> int:
-        return self.get_num_features(n_agents=1)
-
-    @property
-    def use_deltas(self) -> bool:
-        return "delta" in self.features or "delta_fitness" in self.features
-
-    @property
-    def use_ranked_deltas(self) -> bool:
-        return "ranked_delta" in self.features
-
-    @property
-    def use_action_peer_deltas(self) -> bool:
-        return "peer_deltas" in self.features
-
-    @property
-    def use_net_peer_delta(self) -> bool:
-        return "net_peer_delta" in self.features
-
-    @property
-    def use_group_scores(self) -> bool:
-        return (
-            "normalized_rank" in self.features
-            or "delta_mean_score" in self.features
-            or "peer_delta_scores" in self.features
-        )
-
-    @property
-    def use_group_distances(self) -> bool:
-        return (
-            "dist_group_barycentre" in self.features
-            or "dist_others_barycentre" in self.features
-            or "peer_distances" in self.features
-        )
-
-    @property
-    def use_trajectory_context(self) -> bool:
-        return (
-            "fitness_gap_to_best" in self.features
-            or "step_progress" in self.features
-            or "stagnation_ratio" in self.features
-        )
-
-
-# ============================================================================
-# Feature Extractor Implementation
-# ============================================================================
-
 
 class FeatureExtractor:
-    """Extracts candidate move feature tensors for neural network consumption."""
+    """Extracts candidate move feature tensors of shape (B, N, F) for neural policies."""
 
     def __init__(self, config: FeatureConfig | None = None, n_agents: int = 1) -> None:
         self.config = config or FeatureConfig()
@@ -686,30 +467,18 @@ class FeatureExtractor:
         max_steps: int,
         stagnation_counter: torch.Tensor,
     ) -> torch.Tensor:
-        """Extract a structured feature tensor of shape (B, N, num_features).
-
-        Args:
-            states: Current states tensor, shape (B, N).
-            deltas: Candidate move deltas, shape (B, N).
-            current_fitness: Objective values, shape (B,).
-            best_fitness: Best-so-far objective values, shape (B,).
-            group_ctx: Multi-agent group context, if available.
-            group_metrics: Multi-agent group metrics, if available.
-            step: Current search step index.
-            max_steps: Maximum planned search steps.
-            stagnation_counter: Steps without improvement per agent, shape (B,).
-
-        Returns:
-            Tensor of shape (B, N, F) where F = self.config.get_num_features(self.n_agents).
-        """
+        """Extract structured feature tensor of shape (B, N, F)."""
         B, N = deltas.shape
         device = deltas.device
         M = self.n_agents
-        is_multi = M > 1 and group_ctx is not None and group_metrics is not None
+        sharing_enabled = (
+            M > 1
+            and group_ctx is not None
+            and group_metrics is not None
+            and group_ctx.config.share_info
+        )
 
         feature_tensors: list[torch.Tensor] = []
-
-        # Cache precomputations
         cached_ranks: torch.Tensor | None = None
         cached_peer_deltas: torch.Tensor | None = None
         cached_net_peer_delta: torch.Tensor | None = None
@@ -723,8 +492,7 @@ class FeatureExtractor:
             if dim == 0:
                 continue
 
-            # 1. Action-level features: shape (B, N, dim)
-            if feat in ("delta", "delta_fitness"):
+            if feat == "delta":
                 feature_tensors.append(deltas.unsqueeze(-1).float())
 
             elif feat == "ranked_delta":
@@ -733,7 +501,7 @@ class FeatureExtractor:
                 feature_tensors.append(cached_ranks)
 
             elif feat in ("peer_deltas", "net_peer_delta"):
-                if cached_peer_deltas is None and is_multi:
+                if cached_peer_deltas is None and sharing_enabled:
                     cached_peer_deltas, cached_net_peer_delta = compute_action_peer_deltas(
                         states=states,
                         group_ctx=group_ctx,
@@ -742,14 +510,14 @@ class FeatureExtractor:
                         current_fitness=current_fitness,
                     )
                 if feat == "peer_deltas":
-                    if is_multi and cached_peer_deltas is not None:
+                    if sharing_enabled and cached_peer_deltas is not None:
                         feature_tensors.append(cached_peer_deltas)
                     else:
                         feature_tensors.append(
                             torch.zeros((B, N, dim), device=device, dtype=torch.float32)
                         )
                 elif feat == "net_peer_delta":
-                    if is_multi and cached_net_peer_delta is not None:
+                    if sharing_enabled and cached_net_peer_delta is not None:
                         feature_tensors.append(cached_net_peer_delta)
                     else:
                         feature_tensors.append(
@@ -757,37 +525,35 @@ class FeatureExtractor:
                         )
 
             elif feat == "group_mean_locus":
-                if is_multi and group_metrics is not None:
-                    # group_barycentre: (B, N) -> (B, N, 1)
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(group_metrics.group_barycentre.unsqueeze(-1))
                 else:
                     feature_tensors.append(states.float().unsqueeze(-1))
 
             elif feat == "peers_mean_locus":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(group_metrics.others_barycentre.unsqueeze(-1))
                 else:
                     feature_tensors.append(states.float().unsqueeze(-1))
 
             elif feat == "best_locus":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.current_best_agent_states.float().unsqueeze(-1)
                     )
                 else:
                     feature_tensors.append(states.float().unsqueeze(-1))
 
-            elif feat in ("current_locus", "current_bit"):
+            elif feat == "current_locus":
                 feature_tensors.append(states.float().unsqueeze(-1))
 
-            # 2. Agent / Group-level features: broadcast to shape (B, N, dim)
-            elif feat in ("current_fitness", "fitness"):
+            elif feat == "current_fitness":
                 feature_tensors.append(
                     current_fitness.unsqueeze(1).unsqueeze(-1).expand(B, N, 1).float()
                 )
 
             elif feat == "dist_group_barycentre":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.dist_group_barycentre.unsqueeze(1)
                         .unsqueeze(-1)
@@ -800,7 +566,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "dist_others_barycentre":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.dist_others_barycentre.unsqueeze(1)
                         .unsqueeze(-1)
@@ -813,8 +579,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "peer_distances":
-                if is_multi and group_metrics is not None:
-                    # ordered_peer_distances is (B, M - 1) -> expand to (B, N, M - 1)
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ordered_peer_distances.unsqueeze(1)
                         .expand(B, N, M - 1)
@@ -826,7 +591,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "delta_mean_score":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.delta_mean_score.unsqueeze(1)
                         .unsqueeze(-1)
@@ -839,7 +604,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "peer_scores":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ordered_peer_scores.unsqueeze(1).expand(B, N, M - 1).float()
                     )
@@ -849,7 +614,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "peer_delta_scores":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ordered_peer_delta_scores.unsqueeze(1)
                         .expand(B, N, M - 1)
@@ -861,7 +626,7 @@ class FeatureExtractor:
                     )
 
             elif feat == "normalized_rank":
-                if is_multi and group_metrics is not None:
+                if sharing_enabled and group_metrics is not None:
                     feature_tensors.append(
                         group_metrics.ranks.unsqueeze(1).unsqueeze(-1).expand(B, N, 1).float()
                     )
@@ -870,7 +635,6 @@ class FeatureExtractor:
                         torch.full((B, N, 1), 0.5, device=device, dtype=torch.float32)
                     )
 
-            # 3. Contextual features: broadcast to shape (B, N, 1)
             elif feat == "fitness_gap_to_best":
                 fit_gap = (
                     (best_fitness - current_fitness).unsqueeze(1).unsqueeze(-1).expand(B, N, 1)

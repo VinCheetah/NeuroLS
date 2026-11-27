@@ -19,37 +19,11 @@ SeedType = int | None
 BatchShape = tuple[int, int, int]  # (n_instances, n_restarts, n_agents)
 
 
-class ProblemType(StrEnum):
-    """Supported problem categories."""
-
-    NK_LANDSCAPE = "nk_landscape"
-    BINARY = "binary"
-    CONTINUOUS = "continuous"
-    CUSTOM = "custom"
-
-
 class NeighborhoodType(StrEnum):
     """Epistatic interaction models for NK Landscapes."""
 
     ADJACENT = "adjacent"
     RANDOM = "random"
-
-
-class MoveSelectionMode(StrEnum):
-    """Action selection policy mode."""
-
-    ARGMAX = "argmax"
-    SAMPLE = "sample"
-    GREEDY_FIRST = "greedy_first"
-    TABU = "tabu"
-
-
-class AnnealingSchedule(StrEnum):
-    """Cooling schedule types for Simulated Annealing."""
-
-    GEOMETRIC = "geometric"
-    LINEAR = "linear"
-    COSINE = "cosine"
 
 
 class TerminationReason(StrEnum):
@@ -97,7 +71,6 @@ class StoppingCriteria:
             ]
         ):
             self.max_steps = 100
-            print("Warning: No stopping criteria specified. Defaulting to max_steps=100.")
 
     def check(
         self,

@@ -11,6 +11,7 @@ Enables:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from neurols.analysis.interpretability import (
     sample_feature_value,
 )
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
-from neurols.training.registry import list_saved_models
+from neurols.training.registry import DEFAULT_CHECKPOINT_ROOT, ModelManifest, list_saved_models
 
 # ============================================================================
 # Streamlit Page Setup & Custom Styling
@@ -126,6 +127,12 @@ def init_session_state() -> None:
         st.session_state.nk_session = None
     if "selected_agent_idx" not in st.session_state:
         st.session_state.selected_agent_idx = 0
+    if "sidebar_n_agents" not in st.session_state:
+        st.session_state.sidebar_n_agents = 1
+    if "sidebar_nk_n" not in st.session_state:
+        st.session_state.sidebar_nk_n = 12
+    if "sidebar_nk_k" not in st.session_state:
+        st.session_state.sidebar_nk_k = 2
 
 
 init_session_state()
@@ -136,28 +143,56 @@ init_session_state()
 # ============================================================================
 
 
+def discover_saved_models() -> list[ModelManifest]:
+    """Discover saved model checkpoints across CLI, registry, and experiment roots."""
+    search_roots: list[Path] = []
+    env_ckpt_dir = os.environ.get("NEUROLS_CKPT_DIR")
+    if env_ckpt_dir:
+        search_roots.append(Path(env_ckpt_dir))
+    search_roots.extend(
+        [
+            Path(DEFAULT_CHECKPOINT_ROOT),
+            Path("experiments"),
+            ROOT_DIR / "checkpoints",
+            ROOT_DIR / "experiments",
+        ]
+    )
+
+    seen_paths: set[Path] = set()
+    manifests: list[ModelManifest] = []
+    for root in search_roots:
+        for manifest in list_saved_models(root):
+            if manifest.file_path is None:
+                continue
+            resolved = manifest.file_path.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            manifests.append(manifest)
+
+    manifests.sort(key=lambda m: m.created_at, reverse=True)
+    return manifests
+
+
 @st.cache_resource
-def load_inspector(model_path_or_name: str, n_agents: int = 1) -> ModelInspector:
+def load_inspector(
+    model_path_or_name: str,
+    policy_type: str = "linear",
+    features: str = "@basic",
+    n_agents: int = 1,
+) -> ModelInspector:
     """Load or instantiate ModelInspector with caching."""
-    if model_path_or_name.startswith("CUSTOM:"):
-        # Custom on-the-fly model format: CUSTOM:policy_type:features_spec:n_actions
-        parts = model_path_or_name.split(":")
-        p_type = parts[1]
-        feats = parts[2]
-        n_act = int(parts[3])
+    if model_path_or_name == "CUSTOM":
         strat = NeuralLocalSearchStrategy(
-            policy_type=p_type,  # type: ignore
-            features=feats,
-            n_actions=n_act,
+            policy_type=policy_type,  # type: ignore[arg-type]
+            features=features,
             n_agents=n_agents,
         )
         return ModelInspector(strat, n_agents=n_agents)
-    else:
-        # Load from local registry checkpoint
-        return ModelInspector.from_checkpoint(
-            model_path_or_name,
-            override_n_agents=n_agents if n_agents > 1 else None,
-        )
+    return ModelInspector.from_checkpoint(
+        model_path_or_name,
+        override_n_agents=n_agents if n_agents > 1 else None,
+    )
 
 
 # ============================================================================
@@ -166,41 +201,72 @@ def load_inspector(model_path_or_name: str, n_agents: int = 1) -> ModelInspector
 
 st.sidebar.markdown("## 🧠 Sélection du Modèle")
 
-# Discover all saved checkpoints
-saved_models = list_saved_models("checkpoints")
+# Discover all saved checkpoints across registry & experiment directories
+saved_models = discover_saved_models()
 model_options: dict[str, str] = {}
+manifest_by_ref: dict[str, ModelManifest] = {}
 for m in saved_models:
     display = f"📦 {m.experiment_name}/{m.model_name} ({m.policy_type}, M={m.n_agents}, N={m.n})"
-    ref = str(m.file_path) if m.file_path else f"{m.experiment_name}:{m.model_name}"
+    ref = str(m.file_path.resolve()) if m.file_path else f"{m.experiment_name}:{m.model_name}"
     model_options[display] = ref
+    manifest_by_ref[ref] = m
 
 model_options["🛠️ Créer un Modèle Personnalisé (À la volée)"] = "CUSTOM"
 
+option_labels = list(model_options.keys())
+default_idx = 0 if saved_models else len(option_labels) - 1
+env_model_query = os.environ.get("NEUROLS_MODEL")
+if env_model_query:
+    for idx, label in enumerate(option_labels):
+        ref = model_options[label]
+        manifest = manifest_by_ref.get(ref)
+        if ref == env_model_query or (
+            manifest is not None
+            and (
+                manifest.model_name == env_model_query
+                or f"{manifest.experiment_name}:{manifest.model_name}" == env_model_query
+                or f"{manifest.experiment_name}/{manifest.model_name}" == env_model_query
+            )
+        ):
+            default_idx = idx
+            break
+
 selected_model_label = st.sidebar.selectbox(
     "Modèle à Inspecter :",
-    options=list(model_options.keys()),
-    index=0 if saved_models else len(model_options) - 1,
+    options=option_labels,
+    index=default_idx,
 )
 
 model_ref = model_options[selected_model_label]
 
 # Custom model creation UI if selected
+custom_policy = "mlp"
+custom_features = "@default"
 if model_ref == "CUSTOM":
     st.sidebar.markdown("### Configuration Personnalisée")
     custom_policy = st.sidebar.selectbox(
         "Type d'Architecture :",
-        ["linear", "mlp", "per_action", "deepsets", "invariant_nnet", "peer_invariant_per_action"],
-        index=0,
+        ["linear", "mlp", "invariant"],
+        index=1,
     )
     custom_features = st.sidebar.text_input(
         "Spécification des Features :",
-        value="@action_basic,best_locus,dist_others_barycentre,normalized_rank",
-        help="Ex: 'delta,ranked_delta', '@action_basic', '@all'",
+        value="@basic,best_locus,dist_others_barycentre,normalized_rank",
+        help="Ex: 'delta,ranked_delta', '@basic', '@all'",
     )
-    custom_n = st.sidebar.number_input(
-        "Nombre d'actions (N) :", min_value=4, max_value=128, value=12
-    )
-    model_ref = f"CUSTOM:{custom_policy}:{custom_features}:{custom_n}"
+    model_key = f"CUSTOM:{custom_policy}:{custom_features}"
+else:
+    model_key = model_ref
+
+# Sync problem & agent defaults when switching to a saved checkpoint
+selected_manifest = manifest_by_ref.get(model_ref)
+if st.session_state.current_model_key != model_key and selected_manifest is not None:
+    st.session_state["sidebar_n_agents"] = min(max(int(selected_manifest.n_agents or 1), 1), 8)
+    if selected_manifest.n >= 4:
+        st.session_state["sidebar_nk_n"] = min(int(selected_manifest.n), 64)
+        st.session_state["sidebar_nk_k"] = min(
+            int(selected_manifest.k), max(st.session_state["sidebar_nk_n"] - 1, 0)
+        )
 
 # Multi-Agent Configuration
 st.sidebar.markdown("---")
@@ -209,8 +275,8 @@ n_agents = st.sidebar.slider(
     "Nombre d'Agents (M) :",
     min_value=1,
     max_value=8,
-    value=1,
-    help="Si M > 1, active les métriques multi-agents (distance aux pairs, barycentres, consensus, classements).",
+    key="sidebar_n_agents",
+    help="Si M > 1, active les métriques multi-agents (distance aux pairs, barycentres, classements).",
 )
 
 # NK Landscape parameters
@@ -218,14 +284,16 @@ nk_n = st.sidebar.number_input(
     "Dimension N (bits) :",
     min_value=4,
     max_value=64,
-    value=12,
+    key="sidebar_nk_n",
     help="Nombre de variables binaires dans le problème NK.",
 )
+if st.session_state["sidebar_nk_k"] > max(nk_n - 1, 0):
+    st.session_state["sidebar_nk_k"] = max(nk_n - 1, 0)
 nk_k = st.sidebar.slider(
     "Degré d'Epistasie K :",
     min_value=0,
     max_value=max(nk_n - 1, 0),
-    value=min(2, max(nk_n - 1, 0)),
+    key="sidebar_nk_k",
     help="Nombre d'interactions épistatiques par locus (K=0: linéaire, K élevé: très accidenté).",
 )
 nk_topology = st.sidebar.selectbox(
@@ -240,14 +308,16 @@ if st.sidebar.button("🎲 Nouveau Paysage NK & Redémarrage"):
 
 # Load Inspector
 try:
-    inspector = load_inspector(model_ref, n_agents=n_agents)
+    inspector = load_inspector(
+        model_ref, policy_type=custom_policy, features=custom_features, n_agents=n_agents
+    )
 except Exception as e:
     st.sidebar.error(f"Erreur de chargement du modèle : {e}")
     st.stop()
 
 # Detect model change to reset features
-if st.session_state.current_model_key != model_ref:
-    st.session_state.current_model_key = model_ref
+if st.session_state.current_model_key != model_key:
+    st.session_state.current_model_key = model_key
     st.session_state.features_dict = inspector.get_default_feature_vector()
     st.session_state.nk_session = None
 
@@ -260,7 +330,6 @@ for feat_name, default_val in default_features.items():
 # Sidebar Model Specs Overview
 with st.sidebar.expander("ℹ️ Spécifications du Réseau", expanded=False):
     st.markdown(f"**Politique :** `{inspector.strategy.policy_type}`")
-    st.markdown(f"**Mode d'Évaluation :** `{inspector.strategy.eval_mode.value}`")
     st.markdown(f"**Nombre de Paramètres :** `{inspector.strategy.policy.num_parameters}`")
     st.markdown(f"**Nombre d'Entrées (F) :** `{len(inspector.feature_names)}`")
     if inspector.manifest:

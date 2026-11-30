@@ -6,9 +6,9 @@ readme = "README.md"
 authors = [
     { name = "Gardies", email = "vincentgardies03@gmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
-    "torch>=2.2.0",
+    "torch==2.5.1",
     "numpy>=1.26.0",
     "cma>=3.3.0",
     "rich>=13.7.0",
@@ -25,6 +25,14 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.4.0",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu121" }
 
 [project.scripts]
 neurols = "neurols.cli.app:app"

@@ -198,7 +198,11 @@ class NKLandscape(BatchedProblem):
 
         # Compute integer config index for each bit i:
         # (B, N, K+1) @ (K+1, 1) -> (B, N, 1) -> squeeze to (B, N)
-        config_indices = torch.matmul(gathered, self._powers).squeeze(-1)  # (B, N)
+        print("gathered:", gathered.shape, gathered.dtype, gathered.device)
+        print("_powers:", self._powers.shape, self._powers.dtype, self._powers.device)  
+        powers = self._powers.view(1, 1, -1)  # (1, 1, K+1)
+        config_indices = (gathered * powers).sum(dim=-1)  # (B, N)
+        #config_indices = torch.matmul(gathered, self._powers).squeeze(-1)  # (B, N) Not Working
 
         # Lookup contributions from self._tables: shape (N, 2^(K+1))
         # tables_expanded: (1, N, 2^(K+1)) -> expand to (B, N, 2^(K+1))

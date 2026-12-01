@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import torch
 
-from neurols.core.problem import BatchedProblem
+from neurols.core.device import resolve_device
+from neurols.core.problem import BatchedProblem, sample_binary_states
 from neurols.types import DeviceType
 
 
 class OneMax(BatchedProblem):
     """OneMax binary optimization problem: f(x) = count(1s) / N."""
 
-    def __init__(self, n: int = 50, device: DeviceType = "cpu") -> None:
+    def __init__(self, n: int = 50, device: DeviceType | None = None) -> None:
         super().__init__(device=device)
         self.n = n
 
@@ -29,16 +30,17 @@ class OneMax(BatchedProblem):
         return self.n
 
     def to(self, device: DeviceType) -> OneMax:
-        return OneMax(n=self.n, device=device)
+        target = resolve_device(device)
+        if target == self.device:
+            return self
+        return OneMax(n=self.n, device=target)
 
     def sample_initial_states(
         self,
         batch_shape: tuple[int, ...],
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        total_shape = (*batch_shape, self.n)
-        probs = torch.full(total_shape, 0.5, device=self.device)
-        return torch.bernoulli(probs, generator=generator).to(torch.int8)
+        return sample_binary_states(batch_shape, self.n, self.device, generator=generator)
 
     def evaluate(self, states: torch.Tensor) -> torch.Tensor:
         """Evaluate OneMax fitness: fraction of bits set to 1."""
@@ -57,7 +59,7 @@ class OneMax(BatchedProblem):
     def apply_moves(self, states: torch.Tensor, moves: torch.Tensor) -> torch.Tensor:
         orig_shape = states.shape
         states_flat = states.view(-1, self.n).clone()
-        moves_flat = moves.view(-1).long()
+        moves_flat = moves.view(-1).to(device=states_flat.device, dtype=torch.long)
 
         one_hot = torch.zeros_like(states_flat)
         valid = (moves_flat >= 0) & (moves_flat < self.n)
@@ -68,4 +70,6 @@ class OneMax(BatchedProblem):
         return new_states.view(orig_shape)
 
     def compute_distances(self, states1: torch.Tensor, states2: torch.Tensor) -> torch.Tensor:
+        if states1.device != states2.device:
+            states2 = states2.to(states1.device)
         return (states1 != states2).sum(dim=-1).float()

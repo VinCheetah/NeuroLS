@@ -11,7 +11,26 @@ from typing import Generic
 
 import torch
 
+from neurols.core.device import resolve_device
 from neurols.types import DeviceType, MoveType, StateType
+
+
+def sample_binary_states(
+    batch_shape: tuple[int, ...],
+    dimension: int,
+    device: torch.device,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample uniform binary states in {0, 1}^dimension on `device`.
+
+    If `generator` resides on a different device (e.g., CPU generator passed to a
+    GPU problem), sampling runs on `generator.device` before moving to `device`.
+    """
+    total_shape = (*batch_shape, dimension)
+    sample_device = generator.device if generator is not None else device
+    probs = torch.full(total_shape, 0.5, device=sample_device)
+    states = torch.bernoulli(probs, generator=generator).to(torch.int8)
+    return states.to(device) if states.device != device else states
 
 
 class BaseProblem(ABC, Generic[StateType, MoveType]):
@@ -107,12 +126,12 @@ class BatchedProblem(BaseProblem[torch.Tensor, torch.Tensor]):
     Moves are integer tensors of shape `(B,)` indexing candidate neighborhood transitions.
     """
 
-    def __init__(self, device: DeviceType = "cpu") -> None:
-        self._device = torch.device(device)
+    def __init__(self, device: DeviceType | None = None) -> None:
+        self._device = resolve_device(device)
 
     @property
     def device(self) -> torch.device:
-        """PyTorch computation device (CPU or CUDA)."""
+        """PyTorch computation device (CPU, CUDA, or MPS)."""
         return self._device
 
     @abstractmethod

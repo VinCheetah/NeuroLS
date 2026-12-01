@@ -11,11 +11,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupContext, GroupMetrics
 from neurols.strategies.base import BaseStrategy
 from neurols.strategies.neural.features import FeatureConfig, FeatureExtractor
 from neurols.strategies.neural.policy import BaseNeuralPolicy, create_policy
-from neurols.types import HyperparameterSpec, MoveResult, SeedType
+from neurols.types import DeviceType, HyperparameterSpec, MoveResult, SeedType
 
 
 class NeuralLocalSearchStrategy(BaseStrategy):
@@ -36,6 +37,7 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         stop_at_local_optimum: bool = False,
         seed: SeedType = None,
         name: str | None = None,
+        device: DeviceType | None = None,
     ) -> None:
         self.policy_type = policy_type.strip().lower()
         super().__init__(
@@ -67,8 +69,19 @@ class NeuralLocalSearchStrategy(BaseStrategy):
                 rescale=self.rescale,
             )
 
+        self.policy.to(resolve_device(device))
         self._stagnation_counter: torch.Tensor | None = None
         self._prev_best_fitness: torch.Tensor | None = None
+
+    def to(self, device: DeviceType) -> NeuralLocalSearchStrategy:
+        """Move the underlying policy and internal tensors to `device`."""
+        target = resolve_device(device)
+        self.policy.to(target)
+        if self._stagnation_counter is not None:
+            self._stagnation_counter = self._stagnation_counter.to(target)
+        if self._prev_best_fitness is not None:
+            self._prev_best_fitness = self._prev_best_fitness.to(target)
+        return self
 
     @property
     def is_deterministic(self) -> bool:
@@ -126,16 +139,26 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         B, N = deltas.shape
         device = deltas.device
 
+        # Ensure policy and state trackers match incoming tensor device
+        first_param = next(self.policy.parameters(), None)
+        if first_param is not None and first_param.device != device:
+            self.policy.to(device)
+
         if self._stagnation_counter is None or self._stagnation_counter.shape[0] != B:
             self._stagnation_counter = torch.zeros(B, dtype=torch.int64, device=device)
             self._prev_best_fitness = best_fitness.clone()
-        elif self._prev_best_fitness is None or self._prev_best_fitness.shape[0] != B:
-            self._prev_best_fitness = best_fitness.clone()
         else:
-            improved = best_fitness > self._prev_best_fitness
-            self._stagnation_counter[improved] = 0
-            self._stagnation_counter[~improved] += 1
-            self._prev_best_fitness = best_fitness.clone()
+            if self._stagnation_counter.device != device:
+                self._stagnation_counter = self._stagnation_counter.to(device)
+            if self._prev_best_fitness is None or self._prev_best_fitness.shape[0] != B:
+                self._prev_best_fitness = best_fitness.clone()
+            else:
+                if self._prev_best_fitness.device != device:
+                    self._prev_best_fitness = self._prev_best_fitness.to(device)
+                improved = best_fitness > self._prev_best_fitness
+                self._stagnation_counter[improved] = 0
+                self._stagnation_counter[~improved] += 1
+                self._prev_best_fitness = best_fitness.clone()
 
         if group_context is not None and group_context.n_agents != self.n_agents:
             self.n_agents = group_context.n_agents

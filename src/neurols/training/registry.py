@@ -16,6 +16,7 @@ import numpy as np
 
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.training.base import GenerationRecord, TrainResult
+from neurols.types import DeviceType
 
 DEFAULT_CHECKPOINT_ROOT = Path("checkpoints")
 
@@ -205,6 +206,7 @@ def load_model_checkpoint(
     query_or_path: str | Path,
     base_dir: str | Path = DEFAULT_CHECKPOINT_ROOT,
     override_n_agents: int | None = None,
+    device: DeviceType | None = None,
 ) -> tuple[NeuralLocalSearchStrategy, ModelManifest]:
     """Load a trained model checkpoint and recreate its NeuralLocalSearchStrategy with weights."""
     path = resolve_model_path(query_or_path, base_dir=base_dir)
@@ -228,6 +230,7 @@ def load_model_checkpoint(
             strat_cfg.get("stopping_conditions", {}).get("stop_at_local_optimum", False)
         ),
         name=manifest.model_name,
+        device=device,
     )
 
     weights = np.array(manifest.weights, dtype=np.float32)

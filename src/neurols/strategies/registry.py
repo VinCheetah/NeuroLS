@@ -20,7 +20,7 @@ from neurols.strategies.classical import (
     WorstImprovement,
 )
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
-from neurols.types import SeedType
+from neurols.types import DeviceType, SeedType
 
 CLASSICAL_REGISTRY: dict[str, type[BaseStrategy]] = {
     "HillClimber": HillClimber,
@@ -136,6 +136,7 @@ def resolve_strategy(
     max_steps: int = 100,
     seed: SeedType = None,
     checkpoint_dir: str | Path | None = None,
+    device: DeviceType | None = None,
 ) -> BaseStrategy:
     """Resolve a strategy from a classical name, saved checkpoint, or neural specification."""
     from neurols.training.registry import DEFAULT_CHECKPOINT_ROOT, load_model_checkpoint
@@ -151,6 +152,7 @@ def resolve_strategy(
             clean,
             base_dir=ckpt_root,
             override_n_agents=n_agents,
+            device=device,
         )
         return strat
     except FileNotFoundError:
@@ -165,6 +167,7 @@ def resolve_strategy(
             max_steps=max_steps,
             seed=seed,
             name=f"Neural_{policy_type}",
+            device=device,
         )
 
     raise ValueError(f"Unknown strategy or saved model: '{query}'")

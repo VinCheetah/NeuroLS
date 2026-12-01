@@ -260,3 +260,12 @@ NbTimeOption = Annotated[
         min=0.01,
     ),
 ]
+
+DeviceOption = Annotated[
+    str,
+    typer.Option(
+        "--device",
+        "-d",
+        help="Computation device ('auto', 'cuda', 'mps', or 'cpu'). Uses GPU by default if available, else CPU.",
+    ),
+]

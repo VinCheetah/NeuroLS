@@ -46,6 +46,7 @@ from neurols.analysis.plotting import (
 )
 from neurols.cli.args import (
     CheckpointDirOption,
+    DeviceOption,
     EvalRestartsOption,
     EvalStepsOption,
     FeaturesOption,
@@ -76,11 +77,13 @@ from neurols.cli.args import (
 from neurols.cli.helpers import (
     build_stopping_criteria,
     format_criteria_summary,
+    print_device_status,
     run_cma_training,
     save_benchmark_plots,
     save_exploration_plots,
     save_multiagent_plots,
 )
+from neurols.core.device import format_device, resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.runner import BatchedRunner
 from neurols.problems.nk_landscape import NKLandscape
@@ -157,9 +160,11 @@ def run(
     plot: PlotOption = False,
     output_dir: OutputDirOption = Path("experiments/run"),
     ckpt_dir: CheckpointDirOption = DEFAULT_CHECKPOINT_ROOT,
+    device: DeviceOption = "auto",
     seed: SeedOption = 42,
 ) -> None:
     """Execute a local search rollout on an NK Landscape and display summary statistics."""
+    resolved_device = resolve_device(device)
     strat_query = model if model else strategy
     hidden = parse_hidden_layers(hidden_layers) or (10, 5)
     crit_str = format_criteria_summary(steps, budget, max_time)
@@ -170,12 +175,13 @@ def run(
             f"[bold green]NeuroLS Local Search Rollout[/bold green]\n"
             f"Strategy: [cyan]{strat_query}[/cyan] | Landscape: [cyan]NK(N={n}, K={k}, {topology})[/cyan]\n"
             f"Restarts: [yellow]{restarts}[/yellow] | Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info}){train_label}\n"
-            f"Stopping: {crit_str} | Seed: [dim]{seed}[/dim]",
+            f"Stopping: {crit_str} | Device: [cyan]{format_device(resolved_device)}[/cyan] | Seed: [dim]{seed}[/dim]",
             border_style="green",
         )
     )
+    print_device_status(console, resolved_device)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed)
+    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
     group_cfg = GroupConfig(n_agents=agents, share_info=shared_info)
 
     try:
@@ -188,6 +194,7 @@ def run(
             max_steps=steps or 100,
             seed=seed,
             checkpoint_dir=ckpt_dir,
+            device=resolved_device,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -198,7 +205,9 @@ def run(
         console.print(
             f"[bold magenta]Pre-training {strat_instance.name} using CMA-ES ({train_generations} gens)...[/bold magenta]"
         )
-        train_problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed + 1000)
+        train_problem = NKLandscape(
+            n=n, k=k, interaction_type=topology, seed=seed + 1000, device=resolved_device
+        )
         res, _ = run_cma_training(
             console=console,
             strategy=strat_instance,
@@ -210,6 +219,7 @@ def run(
             eval_steps=train_eval_steps,
             sigma0=train_sigma0,
             seed=seed,
+            device=resolved_device,
         )
         console.print(
             f"[bold green]✓ Pre-training complete![/bold green] Best fitness: [bold cyan]{res.best_fitness:.4f}[/bold cyan]"
@@ -223,6 +233,7 @@ def run(
         group_config=group_cfg,
         record_history=True,
         record_states=plot,
+        device=resolved_device,
     )
 
     with console.status("[bold cyan]Running trajectory rollouts..."):
@@ -292,14 +303,16 @@ def train(
     ),
     ckpt_dir: CheckpointDirOption = DEFAULT_CHECKPOINT_ROOT,
     plot: PlotOption = True,
+    device: DeviceOption = "auto",
     seed: SeedOption = 42,
 ) -> None:
     """Train a Neural Local Search policy using CMA-ES and register a reproducible checkpoint."""
+    resolved_device = resolve_device(device)
     hidden = parse_hidden_layers(hidden_layers) or (10, 5)
     feat_desc = f"Features: [yellow]{features}[/yellow]" if features else "Default Features"
     assigned_name = format_strategy_name(model_name or f"{policy_type}_N{n}_K{k}", agents)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed)
+    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
     group_cfg = GroupConfig(n_agents=agents, share_info=shared_info)
     strategy = NeuralLocalSearchStrategy(
         policy_type=policy_type,  # type: ignore[arg-type]
@@ -309,13 +322,15 @@ def train(
         max_steps=eval_steps,
         seed=seed,
         name=assigned_name,
+        device=resolved_device,
     )
 
     hc_runner = BatchedRunner(
         problem=problem,
-        strategy=resolve_strategy("HillClimber"),
+        strategy=resolve_strategy("HillClimber", device=resolved_device),
         max_steps=eval_steps,
         group_config=group_cfg,
+        device=resolved_device,
     )
     hc_traj = hc_runner.run(n_restarts=eval_restarts, seed=seed)
     if agents > 1:
@@ -330,12 +345,13 @@ def train(
             f"[bold magenta]CMA-ES Neuroevolution Training & Model Registration[/bold magenta]\n"
             f"Experiment: [cyan]{exp_name}[/cyan] | Model: [bold white]{assigned_name}[/bold white]\n"
             f"Policy: [cyan]{policy_type}[/cyan] ({strategy.policy.num_parameters} params) | {feat_desc}\n"
-            f"Landscape: [green]NK(N={n}, K={k}, {topology})[/green] | Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info})\n"
+            f"Landscape: [green]NK(N={n}, K={k}, {topology})[/green] | Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info}) | Device: [cyan]{format_device(resolved_device)}[/cyan]\n"
             f"Generations: [yellow]{generations}[/yellow] | Popsize: [yellow]{popsize}[/yellow] | Eval Restarts: [yellow]{eval_restarts}[/yellow] | Sigma0: [yellow]{sigma0}[/yellow]\n"
             f"Baseline HillClimber: [bold green]{hc_baseline:.4f}[/bold green]",
             border_style="magenta",
         )
     )
+    print_device_status(console, resolved_device)
 
     result, table = run_cma_training(
         console=console,
@@ -349,6 +365,7 @@ def train(
         sigma0=sigma0,
         seed=seed,
         record_table=True,
+        device=resolved_device,
     )
 
     if table is not None:
@@ -551,9 +568,11 @@ def benchmark(
     ),
     output_dir: OutputDirOption = Path("experiments/benchmark"),
     ckpt_dir: CheckpointDirOption = DEFAULT_CHECKPOINT_ROOT,
+    device: DeviceOption = "auto",
     seed: SeedOption = 42,
 ) -> None:
     """Compare classical strategies, neural policies, and multi-agent groups."""
+    resolved_device = resolve_device(device)
     crit_str = format_criteria_summary(steps, budget, max_time)
     agent_counts = [int(a.strip()) for a in str(agents).split(",") if a.strip()]
     is_multiagent_sweep = len(agent_counts) > 1
@@ -568,12 +587,13 @@ def benchmark(
         Panel.fit(
             f"[bold green]NeuroLS Unified Benchmark[/bold green]\n"
             f"Landscape: [cyan]NK(N={n}, K={k}, {topology})[/cyan] | {suite_desc} | Restarts: [yellow]{restarts}[/yellow] | {crit_str}\n"
-            f"Pre-train NN: [magenta]{train_nn} ({train_generations} gens)[/magenta] | Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info})",
+            f"Pre-train NN: [magenta]{train_nn} ({train_generations} gens)[/magenta] | Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info}) | Device: [cyan]{format_device(resolved_device)}[/cyan]",
             border_style="green",
         )
     )
+    print_device_status(console, resolved_device)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed)
+    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
     stopping_criteria = build_stopping_criteria(steps, budget, max_time)
 
     if custom_items:
@@ -613,6 +633,7 @@ def benchmark(
             plot=plot,
             output_dir=output_dir,
             seed=seed,
+            device=resolved_device,
         )
         return
 
@@ -624,7 +645,9 @@ def benchmark(
     for spec in suite:
         strat_formatted_name = format_strategy_name(spec.name, primary_agents)
         if spec.model_type == "classical":
-            strat = spec.to_strategy(n_agents=primary_agents, steps=steps or 100, seed=seed)
+            strat = spec.to_strategy(
+                n_agents=primary_agents, steps=steps or 100, seed=seed, device=resolved_device
+            )
             strat.name = strat_formatted_name
             resolved_strategies.append(strat)
             continue
@@ -632,7 +655,10 @@ def benchmark(
         loaded_strat = None
         try:
             loaded_strat, _ = load_model_checkpoint(
-                spec.name, base_dir=ckpt_dir, override_n_agents=primary_agents
+                spec.name,
+                base_dir=ckpt_dir,
+                override_n_agents=primary_agents,
+                device=resolved_device,
             )
         except FileNotFoundError:
             pass
@@ -650,10 +676,13 @@ def benchmark(
             n_agents=primary_agents,
             max_steps=steps or 100,
             seed=seed,
+            device=resolved_device,
         )
 
         if train_nn and train_generations > 0:
-            train_problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed + 1000)
+            train_problem = NKLandscape(
+                n=n, k=k, interaction_type=topology, seed=seed + 1000, device=resolved_device
+            )
             train_res, _ = run_cma_training(
                 console=console,
                 strategy=n_strat,
@@ -666,6 +695,7 @@ def benchmark(
                 sigma0=train_sigma0,
                 seed=seed,
                 label=strat_formatted_name,
+                device=resolved_device,
             )
             training_histories[strat_formatted_name] = train_res.history
             init_f = (
@@ -762,6 +792,7 @@ def benchmark(
             group_config=group_cfg,
             progress_callback=bench_cb,
             seed=seed,
+            device=resolved_device,
         )
 
     table = Table(
@@ -815,6 +846,7 @@ def benchmark(
                     group_config=group_cfg,
                     record_history=True,
                     record_states=True,
+                    device=resolved_device,
                 )
                 trace = runner_trace.run(n_instances=1, n_restarts=1, seed=seed)
                 strat_exp_dir = explore_base / strat.name
@@ -855,10 +887,14 @@ def _run_multiagent_sweep(
     plot: bool,
     output_dir: Path,
     seed: int,
+    device: Any = None,
 ) -> None:
     """Execute a multi-agent sweep benchmark and display the leaderboard."""
-    train_prob = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed)
-    test_prob = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed + 500)
+    resolved_device = resolve_device(device)
+    train_prob = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
+    test_prob = NKLandscape(
+        n=n, k=k, interaction_type=topology, seed=seed + 500, device=resolved_device
+    )
     ma_study = MultiAgentStudy(
         train_problem=train_prob,
         test_problem=test_prob,
@@ -873,6 +909,7 @@ def _run_multiagent_sweep(
         train_eval_restarts=train_eval_restarts,
         train_sigma0=train_sigma0,
         seed=seed,
+        device=resolved_device,
     )
 
     with Progress(
@@ -996,9 +1033,11 @@ def explore(
     plot: PlotOption = True,
     output_dir: OutputDirOption = Path("diagnostics/explore"),
     ckpt_dir: CheckpointDirOption = DEFAULT_CHECKPOINT_ROOT,
+    device: DeviceOption = "auto",
     seed: SeedOption = 42,
 ) -> None:
     """In-depth strategy exploration: trajectory dynamics, 2D projections, action ranks, and stats."""
+    resolved_device = resolve_device(device)
     strat_query = model if model else strategy
     hidden = parse_hidden_layers(hidden_layers) or (10, 5)
 
@@ -1012,6 +1051,7 @@ def explore(
             max_steps=steps or 100,
             seed=seed,
             checkpoint_dir=ckpt_dir,
+            device=resolved_device,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -1020,12 +1060,14 @@ def explore(
         Panel.fit(
             f"[bold cyan]NeuroLS In-Depth Strategy Exploration & Diagnostics[/bold cyan]\n"
             f"Target Strategy: [bold white]{strat_instance.name}[/bold white] | Problem: [green]NK(N={n}, K={k}, {topology})[/green]\n"
-            f"Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info}) | Trace Steps: [yellow]{steps}[/yellow] | Evaluation Restarts: [yellow]{restarts}[/yellow] | 2D Method: [magenta]{reduction.upper()}[/magenta]",
+            f"Agents: [magenta]{agents}[/magenta] (Sharing: {shared_info}) | Trace Steps: [yellow]{steps}[/yellow] | Evaluation Restarts: [yellow]{restarts}[/yellow] | 2D Method: [magenta]{reduction.upper()}[/magenta]\n"
+            f"Device: [cyan]{format_device(resolved_device)}[/cyan]",
             border_style="cyan",
         )
     )
+    print_device_status(console, resolved_device)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed)
+    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
     group_cfg = GroupConfig(n_agents=agents, share_info=shared_info)
     stopping_criteria = build_stopping_criteria(steps, budget, max_time, default_steps=60)
 
@@ -1036,6 +1078,7 @@ def explore(
         group_config=group_cfg,
         record_history=True,
         record_states=True,
+        device=resolved_device,
     )
     with console.status("[bold cyan]Tracing representative trajectory & neighbor rankings..."):
         traj_trace = runner_trace.run(n_instances=1, n_restarts=1, seed=seed)
@@ -1046,6 +1089,7 @@ def explore(
         stopping_criteria=stopping_criteria,
         group_config=group_cfg,
         record_history=False,
+        device=resolved_device,
     )
     with console.status(
         f"[bold cyan]Evaluating statistical performance across {restarts} restarts..."
@@ -1471,21 +1515,26 @@ def interpret_cmd(
     k: KOption = 2,
     agents: NbAgentsOption = 1,
     ckpt_dir: CheckpointDirOption = DEFAULT_CHECKPOINT_ROOT,
+    device: DeviceOption = "auto",
     seed: SeedOption = 42,
 ) -> None:
     """Inspect model reasoning, feature sensitivities, or launch the interactive Streamlit dashboard."""
+    resolved_device = resolve_device(device)
     if cli:
         console.print(
             Panel.fit(
-                "[bold cyan]NeuroLS Model Interpretability & Reasoning Diagnostic[/bold cyan]",
+                f"[bold cyan]NeuroLS Model Interpretability & Reasoning Diagnostic[/bold cyan]\n"
+                f"Device: [cyan]{format_device(resolved_device)}[/cyan]",
                 border_style="cyan",
             )
         )
+        print_device_status(console, resolved_device)
         if model is not None:
             console.print(f"[bold green]Loading Checkpoint:[/bold green] [yellow]{model}[/yellow]")
             inspector = ModelInspector.from_checkpoint(
                 model, base_dir=ckpt_dir, override_n_agents=agents if agents > 1 else None
             )
+            inspector.strategy.to(resolved_device)
         else:
             hidden = parse_hidden_layers(hidden_layers) or (10, 5)
             console.print(
@@ -1497,6 +1546,7 @@ def interpret_cmd(
                 features=features,
                 hidden_layers=hidden,
                 n_agents=agents,
+                device=resolved_device,
             )
             inspector = ModelInspector(strat, n_agents=agents)
 
@@ -1558,7 +1608,9 @@ def interpret_cmd(
         )
         console.print()
 
-        session = RealNKSession(inspector.strategy, n=n, k=k, n_agents=agents, seed=seed)
+        session = RealNKSession(
+            inspector.strategy, n=n, k=k, n_agents=agents, seed=seed, device=resolved_device
+        )
         diag = session.evaluate_current_state()
         agent0 = diag["agents"][0]
         console.print(f"[bold cyan]Real NK Landscape (N={n}, K={k}, Seed={seed}):[/bold cyan]")
@@ -1575,16 +1627,19 @@ def interpret_cmd(
         Panel.fit(
             f"[bold green]Launching NeuroLS Interpretability Dashboard...[/bold green]\n\n"
             f"[cyan]Dashboard URL:[/cyan] http://localhost:{port}\n"
+            f"[cyan]Device:[/cyan] {format_device(resolved_device)}\n"
             f"[dim]Press Ctrl+C to stop.[/dim]",
             border_style="green",
         )
     )
+    print_device_status(console, resolved_device)
     cmd = [sys.executable, "-m", "streamlit", "run", str(dash_path), "--server.port", str(port)]
     if not browser:
         cmd.extend(["--server.headless", "true"])
 
     env = dict(os.environ)
     env["NEUROLS_CKPT_DIR"] = str(ckpt_dir.resolve())
+    env["NEUROLS_DEVICE"] = str(resolved_device)
     if model is not None:
         env["NEUROLS_MODEL"] = model
 

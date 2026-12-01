@@ -98,13 +98,13 @@ class FirstImprovement(BaseStrategy):
                 row_seeds = self._get_row_seeds(states, step)
                 perms: list[torch.Tensor] = []
                 for b in range(B):
-                    g = torch.Generator(device="cpu").manual_seed(int(row_seeds[b].item()))
+                    g = torch.Generator(device=device).manual_seed(int(row_seeds[b].item()))
                     perms.append(torch.randperm(N, generator=g, device=device))
                 order_indices = torch.stack(perms, dim=0)  # (B, N)
             else:
                 # Stochastic permutation across batch
                 # Sort random keys
-                keys = torch.rand((B, N), device=device, generator=self._generator)
+                keys = torch.rand((B, N), device=device, generator=self._resolve_generator(device))
                 order_indices = torch.argsort(keys, dim=-1)  # (B, N)
 
             # Reorder deltas according to permutation:

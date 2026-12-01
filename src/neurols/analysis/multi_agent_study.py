@@ -24,6 +24,7 @@ from neurols.analysis.plotting import (
     plot_sharing_gain_bars,
     plot_step_trajectories,
 )
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.problem import BatchedProblem
 from neurols.core.runner import BatchedRunner
@@ -39,7 +40,7 @@ from neurols.strategies.registry import (
 from neurols.training.base import GenerationRecord, TrainResult
 from neurols.training.cma_es import CMAESOptimizer
 from neurols.training.registry import load_model_checkpoint, save_model_checkpoint
-from neurols.types import StoppingCriteria
+from neurols.types import DeviceType, StoppingCriteria
 
 
 @dataclass
@@ -59,6 +60,7 @@ class ModelSpec:
         n_agents: int = 1,
         steps: int = 100,
         seed: int | None = None,
+        device: DeviceType | None = None,
     ) -> BaseStrategy:
         """Instantiate a runnable BaseStrategy from this ModelSpec."""
         agents = max(self.n_agents, n_agents)
@@ -79,6 +81,7 @@ class ModelSpec:
             n_agents=agents,
             max_steps=steps,
             seed=seed,
+            device=device,
         )
 
     @classmethod
@@ -423,7 +426,12 @@ class MultiAgentStudy:
         train_sigma0: float = 0.5,
         test_restarts: int = 12,
         seed: int = 42,
+        device: DeviceType | None = None,
     ) -> None:
+        if device is not None:
+            target = resolve_device(device)
+            train_problem = train_problem.to(target)
+            test_problem = test_problem.to(target)
         self.train_problem = train_problem
         self.test_problem = test_problem
         self.agent_counts = agent_counts or [1, 4, 10]
@@ -451,7 +459,11 @@ class MultiAgentStudy:
 
         if self.train_generations == 0:
             try:
-                loaded_strat, _ = load_model_checkpoint(spec.name, override_n_agents=n_agents)
+                loaded_strat, _ = load_model_checkpoint(
+                    spec.name,
+                    override_n_agents=n_agents,
+                    device=self.test_problem.device,
+                )
                 return loaded_strat, None
             except FileNotFoundError:
                 pass
@@ -467,6 +479,7 @@ class MultiAgentStudy:
             n_agents=n_agents,
             max_steps=self.train_eval_steps,
             seed=self.seed,
+            device=self.train_problem.device,
         )
 
         if self.train_generations > 0:

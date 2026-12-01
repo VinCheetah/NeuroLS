@@ -94,9 +94,21 @@ class BaseStrategy(ABC):
             self.seed = seed
             self._generator = torch.Generator(device=device)
             self._generator.manual_seed(seed)
-        elif self.seed is not None and self._generator is None:
+        elif self.seed is not None and (
+            self._generator is None or self._generator.device != device
+        ):
             self._generator = torch.Generator(device=device)
             self._generator.manual_seed(self.seed)
+
+    def _resolve_generator(self, device: torch.device) -> torch.Generator | None:
+        """Return an internal RNG generator aligned with `device`."""
+        if self._generator is None:
+            return None
+        if self._generator.device != device:
+            self._generator = torch.Generator(device=device)
+            if self.seed is not None:
+                self._generator.manual_seed(self.seed)
+        return self._generator
 
     @abstractmethod
     def select_move(

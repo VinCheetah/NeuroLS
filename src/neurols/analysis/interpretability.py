@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig, GroupContext, GroupMetrics
 from neurols.core.problem import BatchedProblem
 from neurols.problems.nk_landscape import NKLandscape
@@ -27,6 +28,7 @@ from neurols.training.registry import (
     ModelManifest,
     load_model_checkpoint,
 )
+from neurols.types import DeviceType
 
 # ============================================================================
 # 1. Feature Inspection Metadata & Bounds
@@ -387,9 +389,13 @@ class ModelInspector:
         Returns:
             SingleActionEvaluation with score, breakdown, sensitivities, etc.
         """
-        # Vectorize features in deterministic order
+        # Vectorize features in deterministic order on the policy's device
+        first_param = next(self.strategy.policy.parameters(), None)
+        policy_device = first_param.device if first_param is not None else torch.device("cpu")
         vec = [float(features_dict.get(name, 0.0)) for name in self.feature_names]
-        feat_tensor = torch.tensor([[vec]], dtype=torch.float32)  # shape (1, 1, F)
+        feat_tensor = torch.tensor(
+            [[vec]], dtype=torch.float32, device=policy_device
+        )  # shape (1, 1, F)
 
         # 1. Forward pass
         linear_breakdown: dict[str, float] | None = None
@@ -585,8 +591,11 @@ class RealNKSession:
         interaction_type: str = "adjacent",
         n_agents: int = 1,
         seed: int = 42,
+        device: DeviceType | None = None,
     ) -> None:
+        self.device = resolve_device(device)
         self.strategy = strategy
+        self.strategy.to(self.device)
         self.n = n
         self.k = min(k, n - 1)
         self.interaction_type = interaction_type
@@ -598,28 +607,36 @@ class RealNKSession:
             k=self.k,
             interaction_type=self.interaction_type,
             seed=self.seed,
-            device="cpu",
+            device=self.device,
         )
 
         self.group_config = GroupConfig(n_agents=self.n_agents)
         self.group_context: GroupContext | None = (
-            GroupContext(self.group_config, n_instances=1, n_restarts=1, device="cpu")
+            GroupContext(self.group_config, n_instances=1, n_restarts=1, device=self.device)
             if self.n_agents > 1
             else None
         )
 
         self.step_count = 0
-        self.states: torch.Tensor = torch.zeros((self.n_agents, self.n), dtype=torch.int8)
-        self.best_states: torch.Tensor = torch.zeros((self.n_agents, self.n), dtype=torch.int8)
-        self.best_fitness: torch.Tensor = torch.zeros(self.n_agents, dtype=torch.float32)
-        self.stagnation_counter: torch.Tensor = torch.zeros(self.n_agents, dtype=torch.int64)
+        self.states: torch.Tensor = torch.zeros(
+            (self.n_agents, self.n), dtype=torch.int8, device=self.device
+        )
+        self.best_states: torch.Tensor = torch.zeros(
+            (self.n_agents, self.n), dtype=torch.int8, device=self.device
+        )
+        self.best_fitness: torch.Tensor = torch.zeros(
+            self.n_agents, dtype=torch.float32, device=self.device
+        )
+        self.stagnation_counter: torch.Tensor = torch.zeros(
+            self.n_agents, dtype=torch.int64, device=self.device
+        )
 
         self.trajectory_history: list[dict[str, Any]] = []
         self.reset(seed=seed)
 
     def reset(self, seed: int | None = None) -> None:
         """Sample fresh initial random states for all agents and reset trajectory."""
-        gen = torch.Generator(device="cpu")
+        gen = torch.Generator(device=self.device)
         if seed is not None:
             gen.manual_seed(seed)
         self.states = self.problem.sample_initial_states((self.n_agents,), generator=gen)
@@ -627,7 +644,9 @@ class RealNKSession:
         init_fit = self.problem.evaluate(self.states)
         self.best_fitness = init_fit.clone()
         self.step_count = 0
-        self.stagnation_counter = torch.zeros(self.n_agents, dtype=torch.int64)
+        self.stagnation_counter = torch.zeros(
+            self.n_agents, dtype=torch.int64, device=self.device
+        )
 
         self.trajectory_history = [
             {
@@ -676,6 +695,7 @@ class RealNKSession:
         )  # (M, N, F)
 
         # Model forward pass
+        self.strategy.to(self.device)
         with torch.no_grad():
             logits = self.strategy.policy(features)  # (M, N)
             probs = F.softmax(logits, dim=-1)
@@ -751,7 +771,7 @@ class RealNKSession:
         chosen = diag["agents"][agent_idx]["chosen_action"]
         delta = diag["agents"][agent_idx]["chosen_delta"]
 
-        move_tensor = torch.tensor([chosen], dtype=torch.int64)
+        move_tensor = torch.tensor([chosen], dtype=torch.int64, device=self.device)
         agent_state = self.states[agent_idx : agent_idx + 1]
         new_state = self.problem.apply_moves(agent_state, move_tensor)
         self.states[agent_idx : agent_idx + 1] = new_state
@@ -785,7 +805,7 @@ class RealNKSession:
         deltas = self.problem.get_neighborhood_deltas(self.states)
         delta = float(deltas[agent_idx, bit_idx].item())
 
-        move_tensor = torch.tensor([bit_idx], dtype=torch.int64)
+        move_tensor = torch.tensor([bit_idx], dtype=torch.int64, device=self.device)
         agent_state = self.states[agent_idx : agent_idx + 1]
         new_state = self.problem.apply_moves(agent_state, move_tensor)
         self.states[agent_idx : agent_idx + 1] = new_state
@@ -820,7 +840,7 @@ class RealNKSession:
         chosen_moves = [diag["agents"][i]["chosen_action"] for i in range(self.n_agents)]
         deltas = [diag["agents"][i]["chosen_delta"] for i in range(self.n_agents)]
 
-        moves_tensor = torch.tensor(chosen_moves, dtype=torch.int64)
+        moves_tensor = torch.tensor(chosen_moves, dtype=torch.int64, device=self.device)
         self.states = self.problem.apply_moves(self.states, moves_tensor)
 
         self.step_count += 1
@@ -872,6 +892,7 @@ def explain_decision(
     step: int = 0,
 ) -> dict[str, Any]:
     """Provide a transparent diagnostic breakdown of the strategy's decision on a given state."""
+    states = states.to(problem.device)
     deltas = problem.get_neighborhood_deltas(states)
     curr_fit = problem.evaluate(states)
 
@@ -919,6 +940,7 @@ def compute_feature_sensitivities(
     problem: BatchedProblem,
 ) -> dict[str, float]:
     """Compute average gradient-based saliency / sensitivity of each input feature."""
+    states = states.to(problem.device)
     deltas = problem.get_neighborhood_deltas(states)
     curr_fit = problem.evaluate(states)
     feat_names = strategy.feature_config.get_feature_names(strategy.n_agents)
@@ -926,6 +948,8 @@ def compute_feature_sensitivities(
     if isinstance(strategy.policy, LinearScorer):
         w_dict = strategy.policy.get_feature_weights(feat_names)
         return {k: abs(v) for k, v in w_dict.items()}
+
+    strategy.to(deltas.device)
 
     features = strategy.extractor.extract(
         states=states,

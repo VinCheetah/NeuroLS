@@ -20,6 +20,7 @@ from neurols.core.problem import BatchedProblem
 from neurols.core.runner import BatchedRunner
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.training.base import BaseOptimizer, GenerationRecord, TrainResult
+from neurols.types import DeviceType
 
 
 class CMAESOptimizer(BaseOptimizer):
@@ -36,7 +37,7 @@ class CMAESOptimizer(BaseOptimizer):
         group_config: GroupConfig | None = None,
         use_common_random_numbers: bool = True,
         seed: int | None = 42,
-        device: str | torch.device = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
         super().__init__(
             strategy=strategy,

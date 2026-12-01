@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import torch
 
-from neurols.core.problem import BatchedProblem
+from neurols.core.device import resolve_device
+from neurols.core.problem import BatchedProblem, sample_binary_states
 from neurols.types import DeviceType, NeighborhoodType, SeedType
 
 
@@ -33,7 +34,7 @@ class NKLandscape(BatchedProblem):
         tables: torch.Tensor | None = None,
         interactions: torch.Tensor | None = None,
         seed: SeedType = None,
-        device: DeviceType = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
         """Initialize an NK Landscape instance.
 
@@ -44,7 +45,7 @@ class NKLandscape(BatchedProblem):
             tables: Optional pre-existing contribution tables of shape (N, 2^(K+1)).
             interactions: Optional pre-existing interaction index matrix of shape (N, K+1).
             seed: Optional seed for generating tables and interactions reproducibly.
-            device: Computation device ('cpu' or 'cuda').
+            device: Computation device ('auto', 'cpu', 'cuda', or 'mps'). Defaults to GPU if available.
         """
         super().__init__(device=device)
 
@@ -117,7 +118,7 @@ class NKLandscape(BatchedProblem):
 
     def to(self, device: DeviceType) -> NKLandscape:
         """Move problem tensors to the designated device."""
-        target = torch.device(device)
+        target = resolve_device(device)
         if target == self.device:
             return self
         new_instance = NKLandscape(
@@ -172,9 +173,7 @@ class NKLandscape(BatchedProblem):
         Returns:
             Binary int8 tensor of shape (*batch_shape, N).
         """
-        total_shape = (*batch_shape, self.n)
-        probs = torch.full(total_shape, 0.5, device=self.device)
-        return torch.bernoulli(probs, generator=generator).to(torch.int8)
+        return sample_binary_states(batch_shape, self.n, self.device, generator=generator)
 
     def evaluate(self, states: torch.Tensor) -> torch.Tensor:
         """Vectorized fitness evaluation for a batch of binary states.
@@ -188,7 +187,7 @@ class NKLandscape(BatchedProblem):
             Fitness tensor of shape (*batch_shape,) with values in [0, 1].
         """
         orig_shape = states.shape[:-1]
-        states_flat = states.view(-1, self.n).long()  # (B, N)
+        states_flat = states.view(-1, self.n).to(device=self.device, dtype=torch.long)  # (B, N)
         B = states_flat.shape[0]
 
         # Gather interaction bits for each function i:
@@ -230,7 +229,7 @@ class NKLandscape(BatchedProblem):
             Tensor of shape (*batch_shape, N) containing fitness deltas for flipping bit j.
         """
         orig_shape = states.shape[:-1]
-        states_flat = states.view(-1, self.n).to(torch.int8)  # (B, N)
+        states_flat = states.view(-1, self.n).to(device=self.device, dtype=torch.int8)  # (B, N)
         B = states_flat.shape[0]
 
         # Current base fitness: (B,)
@@ -267,7 +266,7 @@ class NKLandscape(BatchedProblem):
         """
         orig_shape = states.shape
         states_flat = states.view(-1, self.n).clone()
-        moves_flat = moves.view(-1).long()
+        moves_flat = moves.view(-1).to(device=states_flat.device, dtype=torch.long)
 
         # Create one-hot mask for flipped bits
         one_hot = torch.zeros_like(states_flat)
@@ -288,6 +287,8 @@ class NKLandscape(BatchedProblem):
         Returns:
             Hamming distance tensor (*shape,).
         """
+        if states1.device != states2.device:
+            states2 = states2.to(states1.device)
         return (states1 != states2).sum(dim=-1).float()
 
     def analyze_ruggedness(self, n_samples: int = 2000) -> dict[str, float]:
@@ -333,7 +334,7 @@ class MultiNKLandscape(BatchedProblem):
         k: int,
         interaction_type: NeighborhoodType | str = NeighborhoodType.ADJACENT,
         base_seed: SeedType = 42,
-        device: DeviceType = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
         super().__init__(device=device)
         self.n_instances = n_instances
@@ -351,7 +352,7 @@ class MultiNKLandscape(BatchedProblem):
                 k=k,
                 interaction_type=self.interaction_type,
                 seed=inst_seed,
-                device=device,
+                device=self.device,
             )
             self.landscapes.append(ls)
 
@@ -364,7 +365,7 @@ class MultiNKLandscape(BatchedProblem):
         return self.n
 
     def to(self, device: DeviceType) -> MultiNKLandscape:
-        target = torch.device(device)
+        target = resolve_device(device)
         if target == self.device:
             return self
         new_multi = MultiNKLandscape(
@@ -384,9 +385,7 @@ class MultiNKLandscape(BatchedProblem):
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Sample initial states for all instances."""
-        total_shape = (*batch_shape, self.n)
-        probs = torch.full(total_shape, 0.5, device=self.device)
-        return torch.bernoulli(probs, generator=generator).to(torch.int8)
+        return sample_binary_states(batch_shape, self.n, self.device, generator=generator)
 
     def evaluate(self, states: torch.Tensor) -> torch.Tensor:
         """Evaluate states partitioned across instances.
@@ -426,4 +425,6 @@ class MultiNKLandscape(BatchedProblem):
         return self.landscapes[0].apply_moves(states, moves)
 
     def compute_distances(self, states1: torch.Tensor, states2: torch.Tensor) -> torch.Tensor:
+        if states1.device != states2.device:
+            states2 = states2.to(states1.device)
         return (states1 != states2).sum(dim=-1).float()

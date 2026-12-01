@@ -29,6 +29,7 @@ from neurols.analysis.interpretability import (
     RealNKSession,
     sample_feature_value,
 )
+from neurols.core.device import format_device_message, resolve_device
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.training.registry import DEFAULT_CHECKPOINT_ROOT, ModelManifest, list_saved_models
 
@@ -200,6 +201,8 @@ def load_inspector(
 # ============================================================================
 
 st.sidebar.markdown("## 🧠 Sélection du Modèle")
+active_device = resolve_device(os.environ.get("NEUROLS_DEVICE"))
+st.sidebar.caption(f"⚙️ {format_device_message(active_device)}")
 
 # Discover all saved checkpoints across registry & experiment directories
 saved_models = discover_saved_models()
@@ -770,6 +773,7 @@ with tab_real_nk:
             interaction_type=nk_topology,
             n_agents=n_agents,
             seed=nk_seed,
+            device=active_device,
         )
 
     nk_session: RealNKSession = st.session_state.nk_session

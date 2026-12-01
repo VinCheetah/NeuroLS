@@ -9,13 +9,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import torch
+
 from neurols.analysis.metrics import summarize_trajectory
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.problem import BatchedProblem
 from neurols.core.runner import BatchedRunner
 from neurols.core.trajectory import Trajectory
 from neurols.strategies.base import BaseStrategy
-from neurols.types import StoppingCriteria
+from neurols.types import DeviceType, StoppingCriteria
 
 
 @dataclass
@@ -75,18 +78,21 @@ class ExperimentLogger:
         group_config: GroupConfig | None = None,
         progress_callback: Callable[[str, int, int, dict[str, Any]], None] | None = None,
         seed: int = 42,
+        device: DeviceType | None = None,
     ) -> ComparisonResult:
         """Execute a controlled comparison across multiple local search strategies."""
         trajectories: dict[str, Trajectory] = {}
         summary_rows: list[dict[str, Any]] = []
 
+        if device is not None:
+            problem = problem.to(resolve_device(device))
+
         stopping = stopping_criteria or StoppingCriteria(max_steps=max_steps)
 
         # Fix starting states across all strategies for fair evaluation
         B = n_restarts * (group_config.n_agents if group_config else 1)
-        import torch
 
-        gen = torch.Generator().manual_seed(seed)
+        gen = torch.Generator(device=problem.device).manual_seed(seed)
         fixed_initial_states = problem.sample_initial_states((B,), generator=gen)
 
         for i, strat in enumerate(strategies, 1):

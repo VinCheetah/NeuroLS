@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.problem import BatchedProblem
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
+from neurols.types import DeviceType
 
 
 @dataclass
@@ -86,14 +87,19 @@ class BaseOptimizer(ABC):
         eval_restarts: int = 4,
         eval_steps: int = 50,
         group_config: GroupConfig | None = None,
-        device: str | torch.device = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
+        if device is None:
+            self.device = problem.device
+            self.problem = problem
+        else:
+            self.device = resolve_device(device)
+            self.problem = problem.to(self.device)
         self.strategy = strategy
-        self.problem = problem.to(torch.device(device))
+        self.strategy.to(self.device)
         self.eval_restarts = eval_restarts
         self.eval_steps = eval_steps
         self.group_config = group_config or GroupConfig(n_agents=1)
-        self.device = torch.device(device)
 
     @abstractmethod
     def step(self) -> GenerationRecord:

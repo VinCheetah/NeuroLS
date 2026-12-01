@@ -39,6 +39,13 @@ from neurols.analysis.plotting import (
     plot_training_convergence,
 )
 from neurols.cli.app import app, main
+from neurols.core.device import (
+    format_device,
+    format_device_message,
+    get_default_device,
+    is_gpu_available,
+    resolve_device,
+)
 from neurols.core.group import GroupConfig, GroupContext, GroupMetrics
 from neurols.core.problem import BaseProblem, BatchedProblem
 from neurols.core.runner import BatchedRunner, TraditionalRunner
@@ -79,6 +86,7 @@ from neurols.strategies.tuning import HyperparameterTuner, TuningResult, TuningT
 from neurols.training.base import BaseOptimizer, GenerationRecord, TrainResult
 from neurols.training.cma_es import CMAESOptimizer
 from neurols.types import (
+    Device,
     DeviceType,
     HyperparameterSpec,
     MoveResult,
@@ -107,7 +115,13 @@ __all__ = [
     "Trajectory",
     "StepRecord",
     "MoveResult",
+    "Device",
     "DeviceType",
+    "get_default_device",
+    "resolve_device",
+    "format_device",
+    "format_device_message",
+    "is_gpu_available",
     "StoppingCriteria",
     "TerminationReason",
     # Strategies & Registry

@@ -33,13 +33,22 @@ from neurols.analysis.plotting import (
     plot_training_convergence,
     resolve_plot_names,
 )
+from neurols.core.device import format_device_message, resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.problem import BatchedProblem
 from neurols.core.trajectory import Trajectory
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.training.base import GenerationRecord, TrainResult
 from neurols.training.cma_es import CMAESOptimizer
-from neurols.types import StoppingCriteria
+from neurols.types import DeviceType, StoppingCriteria
+
+
+def print_device_status(console: Console, device: DeviceType | None = None) -> None:
+    """Print a concise Rich status line showing the active computation device."""
+    resolved = resolve_device(device)
+    msg = format_device_message(resolved)
+    style = "bold green" if resolved.type in ("cuda", "mps") else "yellow"
+    console.print(f"[{style}]⚙ {msg}[/{style}]")
 
 
 def build_stopping_criteria(
@@ -83,6 +92,7 @@ def run_cma_training(
     seed: int,
     label: str | None = None,
     record_table: bool = False,
+    device: DeviceType | None = None,
 ) -> tuple[TrainResult, Table | None]:
     """Run CMA-ES training with a Rich progress bar and optional generation table."""
     optimizer = CMAESOptimizer(
@@ -94,6 +104,7 @@ def run_cma_training(
         sigma0=sigma0,
         group_config=group_config,
         seed=seed,
+        device=device,
     )
 
     table: Table | None = None

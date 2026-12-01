@@ -99,6 +99,7 @@ class Device(StrEnum):
 
     CPU = "cpu"
     CUDA = "cuda"
+    MPS = "mps"
     AUTO = "auto"
 
 

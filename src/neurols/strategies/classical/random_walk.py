@@ -81,8 +81,9 @@ class RandomWalk(BaseStrategy):
             random_gate = ((row_seeds // N) % 10000).float() / 10000.0
             do_explore = random_gate < self.exploration_rate
         else:
-            random_moves = torch.randint(0, N, (B,), device=device, generator=self._generator)
-            gate = torch.rand((B,), device=device, generator=self._generator)
+            gen = self._resolve_generator(device)
+            random_moves = torch.randint(0, N, (B,), device=device, generator=gen)
+            gate = torch.rand((B,), device=device, generator=gen)
             do_explore = gate < self.exploration_rate
 
         # Best greedy move

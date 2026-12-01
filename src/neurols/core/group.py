@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import torch
 
+from neurols.core.device import resolve_device
 from neurols.types import DeviceType
 
 
@@ -49,7 +50,7 @@ class GroupContext:
         config: GroupConfig,
         n_instances: int,
         n_restarts: int,
-        device: DeviceType = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
         self.config = config
         self.n_instances = n_instances
@@ -57,7 +58,7 @@ class GroupContext:
         self.n_groups = n_instances * n_restarts
         self.n_agents = config.n_agents
         self.total_batch_size = self.n_groups * self.n_agents
-        self.device = torch.device(device)
+        self.device = resolve_device(device)
 
         # Preallocate group index mappings
         self.group_ids = torch.repeat_interleave(
@@ -88,20 +89,21 @@ class GroupContext:
         B, D = states.shape
         G = self.n_groups
         M = self.n_agents
+        dev = states.device
 
         if M == 1 or not self.config.is_multi_agent:
-            zeros_b = torch.zeros(B, device=self.device, dtype=torch.float32)
-            zeros_bm = torch.zeros((B, 0), device=self.device, dtype=torch.float32)
-            zeros_idx = torch.zeros((B, 0), device=self.device, dtype=torch.int64)
+            zeros_b = torch.zeros(B, device=dev, dtype=torch.float32)
+            zeros_bm = torch.zeros((B, 0), device=dev, dtype=torch.float32)
+            zeros_idx = torch.zeros((B, 0), device=dev, dtype=torch.int64)
             return GroupMetrics(
-                pairwise_distances=torch.zeros((B, 1), device=self.device),
+                pairwise_distances=torch.zeros((B, 1), device=dev),
                 mean_peer_distance=zeros_b,
                 min_peer_distance=zeros_b,
                 group_diversity=0.0,
                 group_best_fitness=best_fitness.clone(),
                 group_best_states=best_states.clone(),
                 fitness_diff_to_group_best=zeros_b,
-                ranks=torch.ones(B, device=self.device, dtype=torch.float32),
+                ranks=torch.ones(B, device=dev, dtype=torch.float32),
                 group_mean_fitness=current_fitness.clone(),
                 delta_mean_score=zeros_b,
                 group_barycentre=states.float(),
@@ -131,7 +133,7 @@ class GroupContext:
         mean_peer_dist = (sum_dist / max(M - 1, 1)).view(B)
 
         # Min peer distance (excluding self distance)
-        eye = torch.eye(M, device=self.device, dtype=torch.bool).unsqueeze(0)
+        eye = torch.eye(M, device=dev, dtype=torch.bool).unsqueeze(0)
         dist_no_self = pairwise_dist.masked_fill(eye, float("inf"))
         min_peer_dist, _ = dist_no_self.min(dim=-1)
         min_peer_dist = min_peer_dist.view(B)
@@ -159,7 +161,7 @@ class GroupContext:
         sorted_indices = torch.argsort(fitness_grouped, dim=1)
         ranks_in_group = torch.empty_like(fitness_grouped, dtype=torch.float32)
         ranks_in_group.scatter_(
-            1, sorted_indices, torch.arange(M, device=self.device, dtype=torch.float32).expand(G, M)
+            1, sorted_indices, torch.arange(M, device=dev, dtype=torch.float32).expand(G, M)
         )
         ranks_normalized = (ranks_in_group / (M - 1)).view(B)
 

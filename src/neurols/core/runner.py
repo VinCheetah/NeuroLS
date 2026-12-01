@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import torch
 
+from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig, GroupContext
 from neurols.core.problem import BatchedProblem
 from neurols.core.trajectory import Trajectory
@@ -38,10 +39,14 @@ class BatchedRunner:
         group_config: GroupConfig | None = None,
         record_history: bool = True,
         record_states: bool = False,
-        device: DeviceType = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
-        self.device = torch.device(device)
-        self.problem = problem.to(self.device)
+        if device is None:
+            self.device = problem.device
+            self.problem = problem
+        else:
+            self.device = resolve_device(device)
+            self.problem = problem.to(self.device)
         self.strategy = strategy
 
         if stopping_criteria is not None:
@@ -254,7 +259,9 @@ class BatchedRunner:
                         best_fitness=best_fitness.clone(),
                         chosen_moves=chosen_moves.clone(),
                         delta_fitness=delta_fit.clone(),
-                        group_diversity=torch.tensor(group_metrics.group_diversity),
+                        group_diversity=torch.tensor(
+                            group_metrics.group_diversity, device=self.device
+                        ),
                         states=pre_move_states,
                         action_ranks=action_ranks.clone(),
                     )
@@ -308,11 +315,15 @@ class TraditionalRunner:
         problem: BatchedProblem,
         strategy: BaseStrategy,
         stopping_criteria: StoppingCriteria | None = None,
-        device: DeviceType = "cpu",
+        device: DeviceType | None = None,
     ) -> None:
-        self.problem = problem.to(torch.device(device))
+        if device is None:
+            self.device = problem.device
+            self.problem = problem
+        else:
+            self.device = resolve_device(device)
+            self.problem = problem.to(self.device)
         self.strategy = strategy
-        self.device = torch.device(device)
         self.stopping_criteria = stopping_criteria or StoppingCriteria(max_steps=200)
         self.state: torch.Tensor | None = None
         self.fitness: float = 0.0
@@ -370,10 +381,10 @@ class TraditionalRunner:
 
         record = StepRecord(
             step=self.step_idx,
-            current_fitness=torch.tensor([self.fitness]),
-            best_fitness=torch.tensor([self.best_fitness]),
+            current_fitness=torch.tensor([self.fitness], device=self.device),
+            best_fitness=torch.tensor([self.best_fitness], device=self.device),
             chosen_moves=move_res.chosen_moves,
-            delta_fitness=torch.tensor([delta_val]),
+            delta_fitness=torch.tensor([delta_val], device=self.device),
         )
         self.step_idx += 1
         return record

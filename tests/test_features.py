@@ -66,12 +66,24 @@ def test_peer_ordering_by_fitness() -> None:
     assert torch.isclose(metrics.ordered_peer_delta_scores[0, 0], torch.tensor(-0.70))
     assert torch.isclose(metrics.ordered_peer_delta_scores[0, 1], torch.tensor(-0.30))
 
-    peer_deltas, _ = compute_action_peer_deltas(
+    peer_deltas, net_peer_delta = compute_action_peer_deltas(
         states=states,
         group_ctx=group_ctx,
         group_metrics=metrics,
     )
-    torch.testing.assert_close(peer_deltas[0, 0], torch.tensor([-1.0, 1.0]))
+    assert peer_deltas.shape == (3, 4, 3)
+    # Ordered by descending current fitness: agent 2 (0.90), agent 1 (0.50), agent 0 (0.20)
+    # At locus 0: agent 0 has 0, agent 1 has 0, agent 2 has 1
+    torch.testing.assert_close(peer_deltas[0, 0], torch.tensor([-1.0, 1.0, 0.0]))
+    torch.testing.assert_close(peer_deltas[1, 0], torch.tensor([-1.0, 0.0, 1.0]))
+    torch.testing.assert_close(peer_deltas[2, 0], torch.tensor([0.0, -1.0, -1.0]))
+    # Self entry is 0.0 across all loci at the agent's rank index (0=best, 1=mid, 2=worst)
+    assert (peer_deltas[2, :, 0] == 0.0).all()
+    assert (peer_deltas[1, :, 1] == 0.0).all()
+    assert (peer_deltas[0, :, 2] == 0.0).all()
+    # net_peer_delta is the mean over the (M - 1) other peers
+    torch.testing.assert_close(net_peer_delta[0, 0], torch.tensor([0.0]))
+    torch.testing.assert_close(net_peer_delta[2, 0], torch.tensor([-1.0]))
 
 
 def test_barycentre_and_locus_calculations() -> None:
@@ -145,8 +157,8 @@ def test_feature_extractor_dimensions_and_sharing_mask() -> None:
     assert feat_share.shape == (
         3,
         6,
-        6,
-    )  # delta(1) + peer_deltas(2) + best_locus(1) + dist(1) + rank(1)
+        7,
+    )  # delta(1) + peer_deltas(3) + best_locus(1) + dist(1) + rank(1)
 
     ctx_noshare = GroupContext(
         GroupConfig(n_agents=3, share_info=False), n_instances=1, n_restarts=1
@@ -164,9 +176,20 @@ def test_feature_extractor_dimensions_and_sharing_mask() -> None:
         stagnation_counter=torch.zeros(3, dtype=torch.int64),
     )
     # When share_info=False: peer_deltas == 0, dist_others_barycentre == 0, normalized_rank == 0.5
-    assert (feat_noshare[:, :, 1:3] == 0.0).all()
-    assert (feat_noshare[:, :, 4] == 0.0).all()
-    assert (feat_noshare[:, :, 5] == 0.5).all()
+    assert (feat_noshare[:, :, 1:4] == 0.0).all()
+    assert (feat_noshare[:, :, 5] == 0.0).all()
+    assert (feat_noshare[:, :, 6] == 0.5).all()
+
+    # Verify net_peer_delta fast O(B*N) path matches compute_action_peer_deltas
+    ext_both = FeatureExtractor(FeatureConfig.from_specs("peer_deltas,net_peer_delta"), n_agents=3)
+    ext_net = FeatureExtractor(FeatureConfig.from_specs("net_peer_delta"), n_agents=3)
+    f_both = ext_both.extract(
+        states_3, deltas_3, fit_3, fit_3, ctx_share, metrics_share, 0, 10, torch.zeros(3, dtype=torch.int64)
+    )
+    f_net = ext_net.extract(
+        states_3, deltas_3, fit_3, fit_3, ctx_share, metrics_share, 0, 10, torch.zeros(3, dtype=torch.int64)
+    )
+    torch.testing.assert_close(f_both[:, :, 3:4], f_net)
 
 
 @pytest.mark.parametrize("policy_type", ["linear", "mlp", "invariant"])

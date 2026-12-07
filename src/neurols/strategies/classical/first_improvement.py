@@ -85,12 +85,9 @@ class FirstImprovement(BaseStrategy):
 
         if self.order == "lexicographic":
             # Lexicographic scan: order is 0, 1, ..., N-1
-            # Positive mask: (B, N)
             pos_mask = deltas > 0.0
-            # Find first index along dim 1 where pos_mask is True
-            has_pos, first_idx = torch.max(pos_mask.long(), dim=-1)
-            is_improving = has_pos > 0
-            chosen = torch.where(is_improving, first_idx, torch.tensor(-1, device=device))
+            is_improving, first_idx = pos_mask.max(dim=-1)
+            chosen = torch.where(is_improving, first_idx, -1)
         else:
             # Random order scan
             if self.state_dependent_deterministic:
@@ -103,21 +100,19 @@ class FirstImprovement(BaseStrategy):
                 order_indices = torch.stack(perms, dim=0)  # (B, N)
             else:
                 # Stochastic permutation across batch
-                # Sort random keys
                 keys = torch.rand((B, N), device=device, generator=self._resolve_generator(device))
                 order_indices = torch.argsort(keys, dim=-1)  # (B, N)
 
             # Reorder deltas according to permutation:
             permuted_deltas = torch.gather(deltas, dim=1, index=order_indices)
             pos_mask = permuted_deltas > 0.0
-            has_pos, first_pos_idx = torch.max(pos_mask.long(), dim=-1)  # index into permuted
-            is_improving = has_pos > 0
+            is_improving, first_pos_idx = pos_mask.max(dim=-1)
 
             # Gather actual move index from order_indices
             gathered_move = torch.gather(
                 order_indices, dim=1, index=first_pos_idx.unsqueeze(-1)
             ).squeeze(-1)
-            chosen = torch.where(is_improving, gathered_move, torch.tensor(-1, device=device))
+            chosen = torch.where(is_improving, gathered_move, -1)
 
         stop_mask = ~is_improving if self.stop_at_local_optimum else torch.zeros_like(is_improving)
 

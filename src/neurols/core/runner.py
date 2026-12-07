@@ -151,18 +151,28 @@ class BatchedRunner:
         prev_best_overall = float(best_fitness.max().item())
         termination_reason: str = TerminationReason.MAX_STEPS.value
 
+        need_target_check = self.stopping_criteria.target_fitness is not None
+        need_stagnation_check = self.stopping_criteria.max_stagnation_steps is not None
+        need_step_stats = self.record_history or callback is not None
+        need_group_metrics = n_agents > 1 and (
+            (self.strategy.uses_group_information and self.group_config.share_info)
+            or self.record_history
+            or callback is not None
+        )
+
         # 4. Local Search Iteration Loop
         for step in range(self.max_steps):
             elapsed = time.perf_counter() - start_time
-            best_fit = float(best_fitness.max().item())
-            mean_fit = float(current_fitness.mean().item())
+            best_fit_for_check = (
+                float(best_fitness.max().item()) if need_target_check else prev_best_overall
+            )
 
             # Check combined stopping criteria
             should_stop, stop_reason = self.stopping_criteria.check(
                 step=step,
                 evaluations=total_evaluations,
                 elapsed_seconds=elapsed,
-                best_fitness=best_fit,
+                best_fitness=best_fit_for_check,
                 stagnation_steps=stagnation_steps,
             )
             if should_stop and stop_reason is not None:
@@ -173,15 +183,20 @@ class BatchedRunner:
                 termination_reason = TerminationReason.LOCAL_OPTIMUM.value
                 break
 
-            # Compute group metrics
-            group_metrics = group_ctx.update(
-                states=states,
-                current_fitness=current_fitness,
-                best_fitness=best_fitness,
-                best_states=best_states,
-            )
-            if n_agents > 1:
-                diversity_history.append(group_metrics.group_diversity)
+            # Compute group metrics only when needed
+            if need_group_metrics:
+                group_metrics = group_ctx.update(
+                    states=states,
+                    current_fitness=current_fitness,
+                    best_fitness=best_fitness,
+                    best_states=best_states,
+                )
+                diversity_val = group_metrics.group_diversity
+                if self.record_history:
+                    diversity_history.append(diversity_val)
+            else:
+                group_metrics = None
+                diversity_val = 0.0
 
             # Compute neighborhood deltas (N evaluations per active batch member)
             deltas = self.problem.get_neighborhood_deltas(states)  # (B, N)
@@ -202,56 +217,78 @@ class BatchedRunner:
             if move_res.stop_mask is not None:
                 active_mask &= ~move_res.stop_mask
 
-            # Compute neighbor rank of chosen moves (set -1 for inactive / invalid moves)
-            valid_idx = chosen_moves.clamp(min=0, max=N - 1).unsqueeze(1)
-            chosen_deltas = deltas.gather(1, valid_idx).squeeze(1)
-            action_ranks = (deltas > chosen_deltas.unsqueeze(1)).sum(dim=1)
-            action_ranks = torch.where((chosen_moves >= 0) & active_mask, action_ranks, -1)
-
-            # Keep pre-move states snapshot if record_states is enabled
-            pre_move_states = states.clone() if self.record_states else None
+            if self.record_history:
+                # Compute neighbor rank of chosen moves (set -1 for inactive / invalid moves)
+                valid_idx = chosen_moves.clamp(min=0, max=N - 1).unsqueeze(1)
+                chosen_deltas = deltas.gather(1, valid_idx).squeeze(1)
+                action_ranks = (deltas > chosen_deltas.unsqueeze(1)).sum(dim=1)
+                action_ranks = torch.where((chosen_moves >= 0) & active_mask, action_ranks, -1)
+                pre_move_states = states.clone() if self.record_states else None
+            else:
+                action_ranks = None
+                pre_move_states = None
 
             # Apply moves only for active agents with valid move index (>= 0)
             valid_moves = (chosen_moves >= 0) & active_mask
-            prev_fitness = current_fitness.clone()
+            prev_fitness = (
+                current_fitness.clone()
+                if (self.record_history or need_stagnation_check)
+                else current_fitness
+            )
 
-            if valid_moves.any():
+            if valid_moves.all():
+                states = self.problem.apply_moves(states, chosen_moves)
+                current_fitness = self.problem.evaluate(states)
+                total_evaluations += total_batch_size
+                improved = current_fitness > best_fitness
+                if improved.any():
+                    best_fitness = torch.where(improved, current_fitness, best_fitness)
+                    best_states = torch.where(improved.unsqueeze(1), states, best_states)
+            elif valid_moves.any():
                 new_states = self.problem.apply_moves(states, chosen_moves)
-                # Update states only where valid_moves is True
                 states = torch.where(valid_moves.unsqueeze(1), new_states, states)
-
-                # Re-evaluate fitness
                 new_fitness = self.problem.evaluate(states)
                 total_evaluations += int(valid_moves.sum().item())
                 current_fitness = torch.where(valid_moves, new_fitness, current_fitness)
-
-                # Update best so far
                 improved = current_fitness > best_fitness
                 if improved.any():
                     best_fitness = torch.where(improved, current_fitness, best_fitness)
                     best_states = torch.where(improved.unsqueeze(1), states, best_states)
 
             # Steps taken tracking
-            steps_taken[active_mask] += 1
+            steps_taken += active_mask.long()
 
-            # Metric recording
-            delta_fit = current_fitness - prev_fitness
-            mean_fit = float(current_fitness.mean().item())
-            best_fit = float(best_fitness.max().item())
-            mean_fit_history.append(mean_fit)
-            best_fit_history.append(best_fit)
-
-            # Stagnation tracking: reset if batch best improved or if any active agent improved
-            any_active_improved = (
-                (delta_fit > 1e-6)[active_mask].any().item() if active_mask.any() else False
+            # Metric recording & stagnation tracking
+            delta_fit = (
+                current_fitness - prev_fitness
+                if (self.record_history or need_stagnation_check)
+                else None
             )
-            if any_active_improved or best_fit > prev_best_overall + 1e-6:
-                stagnation_steps = 0
-                prev_best_overall = max(prev_best_overall, best_fit)
-            else:
-                stagnation_steps += 1
 
-            if self.record_history:
+            if need_step_stats:
+                mean_fit = float(current_fitness.mean().item())
+                best_fit = float(best_fitness.max().item())
+                mean_fit_history.append(mean_fit)
+                best_fit_history.append(best_fit)
+            else:
+                mean_fit = 0.0
+                best_fit = prev_best_overall
+
+            if need_stagnation_check:
+                if not need_step_stats:
+                    best_fit = float(best_fitness.max().item())
+                any_active_improved = (
+                    (delta_fit > 1e-6)[active_mask].any().item()
+                    if delta_fit is not None and active_mask.any()
+                    else False
+                )
+                if any_active_improved or best_fit > prev_best_overall + 1e-6:
+                    stagnation_steps = 0
+                    prev_best_overall = max(prev_best_overall, best_fit)
+                else:
+                    stagnation_steps += 1
+
+            if self.record_history and delta_fit is not None:
                 step_records.append(
                     StepRecord(
                         step=step,
@@ -259,16 +296,14 @@ class BatchedRunner:
                         best_fitness=best_fitness.clone(),
                         chosen_moves=chosen_moves.clone(),
                         delta_fitness=delta_fit.clone(),
-                        group_diversity=torch.tensor(
-                            group_metrics.group_diversity, device=self.device
-                        ),
+                        group_diversity=torch.tensor(diversity_val, device=self.device),
                         states=pre_move_states,
-                        action_ranks=action_ranks.clone(),
+                        action_ranks=action_ranks.clone() if action_ranks is not None else None,
                     )
                 )
 
             if callback is not None:
-                callback(step, mean_fit, best_fit, group_metrics.group_diversity)
+                callback(step, mean_fit, best_fit, diversity_val)
 
         elapsed = time.perf_counter() - start_time
 

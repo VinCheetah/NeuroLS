@@ -59,8 +59,7 @@ class Emerging(BaseStrategy):
         pos_count = pos_mask.sum(dim=-1)
         is_improving = pos_count > 0
 
-        inf_fill = torch.tensor(float("inf"), device=device, dtype=deltas.dtype)
-        pos_only = torch.where(pos_mask, deltas, inf_fill)
+        pos_only = deltas.masked_fill(~pos_mask, float("inf"))
         _, sorted_indices = torch.sort(pos_only, dim=-1, descending=False, stable=True)
 
         median_pos_idx = (pos_count - 1).clamp_min(0) // 2

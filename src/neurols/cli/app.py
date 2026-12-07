@@ -333,12 +333,7 @@ def train(
         device=resolved_device,
     )
     hc_traj = hc_runner.run(n_restarts=eval_restarts, seed=seed)
-    if agents > 1:
-        hc_baseline = float(
-            hc_traj.best_fitness.view(eval_restarts, agents).max(dim=-1).values.mean().item()
-        )
-    else:
-        hc_baseline = hc_traj.average_best_fitness
+    hc_baseline = hc_traj.average_group_best_fitness
 
     console.print(
         Panel.fit(
@@ -1445,7 +1440,7 @@ def features_list() -> None:
     for k, desc in FEATURE_REGISTRY.items():
         if desc.category == "action":
             dim_str = (
-                "M - 1"
+                "M"
                 if desc.name == "peer_deltas"
                 else ("1 (if M>1)" if desc.is_multi_agent else "1")
             )

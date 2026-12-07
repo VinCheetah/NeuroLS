@@ -99,13 +99,25 @@ def test_action_peer_deltas_invariance() -> None:
     states = torch.tensor([[0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0]], dtype=torch.int8)
 
     peer_deltas, net_delta = compute_action_peer_deltas(states, group_ctx, sort_peers=True)
-    assert peer_deltas.shape == (3, 4, 2)
+    assert peer_deltas.shape == (3, 4, 3)
     assert net_delta.shape == (3, 4, 1)
-    torch.testing.assert_close(peer_deltas[0, 0], torch.tensor([-1.0, 1.0]))
+    torch.testing.assert_close(peer_deltas[0, 0], torch.tensor([-1.0, 0.0, 1.0]))
+
+    # With fitness (including ties): each agent has exactly one 0.0 at its rank position
+    fit_tied = torch.tensor([0.5, 0.5, 0.9], dtype=torch.float32)
+    pd_fit, nd_fit = compute_action_peer_deltas(
+        states, group_ctx, sort_peers=True, current_fitness=fit_tied
+    )
+    assert pd_fit.shape == (3, 4, 3)
+    assert (pd_fit[2, :, 0] == 0.0).all()
+    assert (pd_fit[0, :, 1] == 0.0).all()
+    assert (pd_fit[1, :, 2] == 0.0).all()
+    torch.testing.assert_close(nd_fit[0, 0], torch.tensor([0.0]))
 
     group_no_share = GroupConfig(n_agents=3, share_info=False)
     ctx_no_share = GroupContext(config=group_no_share, n_instances=1, n_restarts=1)
     p_zeros, n_zeros = compute_action_peer_deltas(states, ctx_no_share, sort_peers=True)
+    assert p_zeros.shape == (3, 4, 3)
     assert (p_zeros == 0).all()
     assert (n_zeros == 0).all()
 

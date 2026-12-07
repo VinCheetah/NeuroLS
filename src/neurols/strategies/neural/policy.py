@@ -42,12 +42,22 @@ class BaseNeuralPolicy(nn.Module, ABC):
 
     def set_flat_weights(self, flat_weights: np.ndarray) -> None:
         """Load flat parameter vector back into PyTorch parameters."""
+        params = list(self.parameters())
+        if not params:
+            return
+        first_p = params[0]
+        np_dtype = np.float64 if first_p.dtype == torch.float64 else np.float32
+        flat_tensor = torch.from_numpy(np.ascontiguousarray(flat_weights, dtype=np_dtype)).to(
+            first_p.device
+        )
         offset = 0
         with torch.no_grad():
-            for p in self.parameters():
+            for p in params:
                 numel = p.numel()
-                slice_arr = flat_weights[offset : offset + numel]
-                p.copy_(torch.from_numpy(slice_arr).view_as(p).to(p.device, dtype=p.dtype))
+                slice_t = flat_tensor[offset : offset + numel].view_as(p)
+                if slice_t.device != p.device or slice_t.dtype != p.dtype:
+                    slice_t = slice_t.to(p.device, dtype=p.dtype)
+                p.copy_(slice_t)
                 offset += numel
 
     @property

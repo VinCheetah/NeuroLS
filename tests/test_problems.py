@@ -73,3 +73,27 @@ def test_multi_nk_landscape() -> None:
 
     deltas = multi.get_neighborhood_deltas(states)
     assert deltas.shape == (n_inst, 4, n)
+
+    # Verify MultiNKLandscape deltas match single-flip evaluate differences
+    base_fit = multi.evaluate(states)
+    for move_idx in range(n):
+        moves = torch.full((n_inst, 4), move_idx, dtype=torch.long)
+        flipped = multi.apply_moves(states, moves)
+        expected = multi.evaluate(flipped) - base_fit
+        torch.testing.assert_close(deltas[:, :, move_idx], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("k", [0, 1, 4])
+@pytest.mark.parametrize("topology", [NeighborhoodType.ADJACENT, NeighborhoodType.RANDOM])
+def test_nk_landscape_incremental_deltas_exactness(k: int, topology: NeighborhoodType) -> None:
+    n = 10
+    landscape = NKLandscape(n=n, k=k, interaction_type=topology, seed=7)
+    states = landscape.sample_initial_states((6,))
+    base_fit = landscape.evaluate(states)
+    deltas = landscape.get_neighborhood_deltas(states)
+
+    for move_idx in range(n):
+        moves = torch.full((6,), move_idx, dtype=torch.long)
+        flipped = landscape.apply_moves(states, moves)
+        expected = landscape.evaluate(flipped) - base_fit
+        torch.testing.assert_close(deltas[:, move_idx], expected, atol=1e-5, rtol=1e-5)

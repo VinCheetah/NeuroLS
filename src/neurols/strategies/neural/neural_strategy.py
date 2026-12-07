@@ -156,9 +156,10 @@ class NeuralLocalSearchStrategy(BaseStrategy):
                 if self._prev_best_fitness.device != device:
                     self._prev_best_fitness = self._prev_best_fitness.to(device)
                 improved = best_fitness > self._prev_best_fitness
-                self._stagnation_counter[improved] = 0
-                self._stagnation_counter[~improved] += 1
-                self._prev_best_fitness = best_fitness.clone()
+                self._stagnation_counter = torch.where(
+                    improved, 0, self._stagnation_counter + 1
+                )
+                self._prev_best_fitness.copy_(best_fitness)
 
         if group_context is not None and group_context.n_agents != self.n_agents:
             self.n_agents = group_context.n_agents
@@ -188,7 +189,7 @@ class NeuralLocalSearchStrategy(BaseStrategy):
         if self.stop_at_local_optimum:
             is_optimum = (deltas <= 0.0).all(dim=-1)
             stop_mask = is_optimum
-            chosen = torch.where(stop_mask, torch.tensor(-1, device=device), chosen)
+            chosen = torch.where(stop_mask, -1, chosen)
         else:
             stop_mask = torch.zeros(B, dtype=torch.bool, device=device)
 

@@ -153,13 +153,7 @@ class CMAESOptimizer(BaseOptimizer):
             seed=seed,
         )
 
-        if self.group_config.n_agents > 1:
-            # Cooperative team objective: average across restarts of the best fitness found within each team
-            M = self.group_config.n_agents
-            best_grouped = traj.best_fitness.view(-1, M)
-            team_bests = best_grouped.max(dim=-1).values
-            return float(team_bests.mean().item())
-        return traj.average_best_fitness
+        return traj.average_group_best_fitness
 
     def step(self) -> GenerationRecord:
         """Execute one generation of CMA-ES."""

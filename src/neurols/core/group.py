@@ -60,13 +60,28 @@ class GroupContext:
         self.total_batch_size = self.n_groups * self.n_agents
         self.device = resolve_device(device)
 
-        # Preallocate group index mappings
+        # Preallocate group index mappings and reusable masks
         self.group_ids = torch.repeat_interleave(
             torch.arange(self.n_groups, device=self.device), self.n_agents
         )
         self.agent_in_group_ids = torch.arange(self.n_agents, device=self.device).repeat(
             self.n_groups
         )
+        self._eye = torch.eye(self.n_agents, device=self.device, dtype=torch.bool).unsqueeze(0)
+        self._arange_m = torch.arange(self.n_agents, device=self.device, dtype=torch.int64)
+        self._desc_ranks = torch.arange(
+            self.n_agents - 1, -1, -1, device=self.device, dtype=torch.float32
+        )
+
+    def _helpers_for_device(
+        self, dev: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return cached (eye, arange_m, desc_ranks) tensors on `dev`."""
+        if self._eye.device != dev:
+            self._eye = self._eye.to(dev)
+            self._arange_m = self._arange_m.to(dev)
+            self._desc_ranks = self._desc_ranks.to(dev)
+        return self._eye, self._arange_m, self._desc_ranks
 
     def update(
         self,
@@ -87,7 +102,6 @@ class GroupContext:
             GroupMetrics containing extracted relational features and diversity measures.
         """
         B, D = states.shape
-        G = self.n_groups
         M = self.n_agents
         dev = states.device
 
@@ -95,6 +109,7 @@ class GroupContext:
             zeros_b = torch.zeros(B, device=dev, dtype=torch.float32)
             zeros_bm = torch.zeros((B, 0), device=dev, dtype=torch.float32)
             zeros_idx = torch.zeros((B, 0), device=dev, dtype=torch.int64)
+            zeros_agent_idx = torch.zeros((B, 1), device=dev, dtype=torch.int64)
             return GroupMetrics(
                 pairwise_distances=torch.zeros((B, 1), device=dev),
                 mean_peer_distance=zeros_b,
@@ -110,6 +125,7 @@ class GroupContext:
                 dist_group_barycentre=zeros_b,
                 others_barycentre=states.float(),
                 dist_others_barycentre=zeros_b,
+                ordered_agent_indices=zeros_agent_idx,
                 ordered_peer_indices=zeros_idx,
                 ordered_peer_distances=zeros_bm,
                 ordered_peer_scores=zeros_bm,
@@ -117,26 +133,30 @@ class GroupContext:
                 current_best_agent_states=states.clone(),
             )
 
+        if B % M != 0:
+            raise ValueError(f"Batch size B={B} must be divisible by n_agents M={M}")
+        G = B // M
+        eye, arange_m, desc_ranks = self._helpers_for_device(dev)
+
         # Reshape to (G, M, D) and (G, M)
-        states_grouped = states.view(G, M, D)
-        fitness_grouped = current_fitness.view(G, M)
-        best_fitness_grouped = best_fitness.view(G, M)
-        best_states_grouped = best_states.view(G, M, D)
+        states_grouped = states.reshape(G, M, D)
+        fitness_grouped = current_fitness.reshape(G, M)
+        best_fitness_grouped = best_fitness.reshape(G, M)
+        best_states_grouped = best_states.reshape(G, M, D)
 
         # 1. Pairwise Hamming Distances within each group: shape (G, M, M)
         diffs = states_grouped.unsqueeze(2) != states_grouped.unsqueeze(1)  # (G, M, M, D)
         pairwise_dist = diffs.sum(dim=-1).float()  # (G, M, M)
-        pairwise_dist_flat = pairwise_dist.view(B, M)
+        pairwise_dist_flat = pairwise_dist.reshape(B, M)
 
         # Mean peer distance (excluding self distance of 0)
         sum_dist = pairwise_dist.sum(dim=-1)  # (G, M)
-        mean_peer_dist = (sum_dist / max(M - 1, 1)).view(B)
+        mean_peer_dist = (sum_dist / max(M - 1, 1)).reshape(B)
 
         # Min peer distance (excluding self distance)
-        eye = torch.eye(M, device=dev, dtype=torch.bool).unsqueeze(0)
         dist_no_self = pairwise_dist.masked_fill(eye, float("inf"))
         min_peer_dist, _ = dist_no_self.min(dim=-1)
-        min_peer_dist = min_peer_dist.view(B)
+        min_peer_dist = min_peer_dist.reshape(B)
 
         # Group diversity: average pairwise distance over all distinct pairs
         distinct_sum = pairwise_dist.sum(dim=(-1, -2)) / 2.0  # (G,)
@@ -145,25 +165,27 @@ class GroupContext:
 
         # 2. Historical Group Best Fitness & States
         max_best_fit, best_agent_idx = best_fitness_grouped.max(dim=1)  # (G,)
-        group_best_fit = torch.repeat_interleave(max_best_fit, M)  # (B,)
+        group_best_fit = max_best_fit.unsqueeze(1).expand(G, M).reshape(B)
         gather_idx = best_agent_idx.view(G, 1, 1).expand(G, 1, D)
         group_best_states_per_group = best_states_grouped.gather(1, gather_idx).squeeze(1)
-        group_best_states = torch.repeat_interleave(group_best_states_per_group, M, dim=0)
+        group_best_states = group_best_states_per_group.unsqueeze(1).expand(G, M, D).reshape(B, D)
         fitness_diff = group_best_fit - current_fitness
 
-        # 3. Current Best Agent in Group
-        max_curr_fit, curr_best_agent_idx = fitness_grouped.max(dim=1)
+        # 3. Single canonical sort of current fitness per group (descending: best first)
+        sorted_fit, sorted_idx = fitness_grouped.sort(dim=-1, descending=True, stable=True)  # (G, M)
+
+        # Current Best Agent in Group
+        curr_best_agent_idx = sorted_idx[:, 0]
         curr_gather_idx = curr_best_agent_idx.view(G, 1, 1).expand(G, 1, D)
         curr_best_states_per_group = states_grouped.gather(1, curr_gather_idx).squeeze(1)
-        current_best_agent_states = torch.repeat_interleave(curr_best_states_per_group, M, dim=0)
+        current_best_agent_states = (
+            curr_best_states_per_group.unsqueeze(1).expand(G, M, D).reshape(B, D)
+        )
 
         # 4. Ranks within group (normalized [0, 1], where 1.0 is highest fitness)
-        sorted_indices = torch.argsort(fitness_grouped, dim=1)
-        ranks_in_group = torch.empty_like(fitness_grouped, dtype=torch.float32)
-        ranks_in_group.scatter_(
-            1, sorted_indices, torch.arange(M, device=dev, dtype=torch.float32).expand(G, M)
-        )
-        ranks_normalized = (ranks_in_group / (M - 1)).view(B)
+        ranks_in_group = torch.empty((G, M), device=dev, dtype=torch.float32)
+        ranks_in_group.scatter_(1, sorted_idx, desc_ranks.expand(G, M))
+        ranks_normalized = (ranks_in_group / (M - 1)).reshape(B)
 
         # 5. Group Mean Fitness & Delta score to average
         group_mean_fit = fitness_grouped.mean(dim=1, keepdim=True).expand(G, M).reshape(B)
@@ -176,7 +198,7 @@ class GroupContext:
 
         # Hamming / L1 distance to group barycentre normalized by D
         dist_group_barycentre = (
-            torch.abs(states_float - group_barycentre_g.unsqueeze(1)).mean(dim=-1).view(B)
+            torch.abs(states_float - group_barycentre_g.unsqueeze(1)).mean(dim=-1).reshape(B)
         )
 
         # Barycentre of others (excluding self)
@@ -185,25 +207,21 @@ class GroupContext:
         others_barycentre = others_barycentre_g.reshape(B, D)
 
         # Distance to others' barycentre normalized by D
-        dist_others_barycentre = torch.abs(states_float - others_barycentre_g).mean(dim=-1).view(B)
+        dist_others_barycentre = (
+            torch.abs(states_float - others_barycentre_g).mean(dim=-1).reshape(B)
+        )
 
-        # 7. Ordered Peers by Fitness (Highest fitness peer first)
-        # Mask out self by setting diagonal to -infinity
-        peer_fit_matrix = fitness_grouped.unsqueeze(1).expand(G, M, M).clone()
-        peer_fit_masked = peer_fit_matrix.masked_fill(eye, -float("inf"))
-        sorted_peer_fit, sorted_peer_idx = peer_fit_masked.sort(dim=-1, descending=True)
-        ordered_peer_indices = sorted_peer_idx[:, :, : M - 1]  # (G, M, M - 1)
-        ordered_peer_scores = sorted_peer_fit[:, :, : M - 1]  # (G, M, M - 1)
+        # 7. Ordered Agents (all M) & Ordered Peers (M - 1) derived from the single group sort
+        sorted_idx_exp = sorted_idx.unsqueeze(1).expand(G, M, M)
+        sorted_fit_exp = sorted_fit.unsqueeze(1).expand(G, M, M)
+        not_self = sorted_idx_exp != arange_m.view(1, M, 1)
+        ordered_peer_indices = sorted_idx_exp.masked_select(not_self).view(G, M, M - 1)
+        ordered_peer_scores = sorted_fit_exp.masked_select(not_self).view(G, M, M - 1)
 
-        # Gather peer states ordered by fitness
-        ordered_gather_idx = ordered_peer_indices.unsqueeze(-1).expand(G, M, M - 1, D)
-        ordered_peer_states = torch.gather(
-            states_grouped.unsqueeze(1).expand(G, M, M, D), dim=2, index=ordered_gather_idx
-        )  # (G, M, M - 1, D)
-
-        # Ordered peer distances normalized by D
-        ordered_diff = states_grouped.unsqueeze(2) != ordered_peer_states
-        ordered_peer_distances = ordered_diff.sum(dim=-1).float() / float(D)  # (G, M, M - 1)
+        # Reuse precomputed pairwise_dist instead of recomputing (G, M, M-1, D) comparisons
+        ordered_peer_distances = (
+            torch.gather(pairwise_dist, dim=2, index=ordered_peer_indices) / float(D)
+        )
 
         # Ordered peer delta scores: f(self) - f(peer)
         self_fit_expanded = fitness_grouped.unsqueeze(2).expand(G, M, M - 1)
@@ -224,6 +242,7 @@ class GroupContext:
             dist_group_barycentre=dist_group_barycentre,
             others_barycentre=others_barycentre,
             dist_others_barycentre=dist_others_barycentre,
+            ordered_agent_indices=sorted_idx_exp.reshape(B, M),
             ordered_peer_indices=ordered_peer_indices.reshape(B, M - 1),
             ordered_peer_distances=ordered_peer_distances.reshape(B, M - 1),
             ordered_peer_scores=ordered_peer_scores.reshape(B, M - 1),
@@ -251,6 +270,7 @@ class GroupMetrics:
         dist_group_barycentre: Normalized Hamming distance to group barycentre, shape (B,).
         others_barycentre: Centroid of other peers in the group, shape (B, D).
         dist_others_barycentre: Normalized Hamming distance to others' barycentre, shape (B,).
+        ordered_agent_indices: Indices of all M agents sorted by descending current fitness, shape (B, M).
         ordered_peer_indices: Indices of peers sorted by descending fitness, shape (B, M - 1).
         ordered_peer_distances: Normalized Hamming distance to peers sorted by fitness, shape (B, M - 1).
         ordered_peer_scores: Fitness scores of peers sorted by descending fitness, shape (B, M - 1).
@@ -272,6 +292,7 @@ class GroupMetrics:
     dist_group_barycentre: torch.Tensor
     others_barycentre: torch.Tensor
     dist_others_barycentre: torch.Tensor
+    ordered_agent_indices: torch.Tensor
     ordered_peer_indices: torch.Tensor
     ordered_peer_distances: torch.Tensor
     ordered_peer_scores: torch.Tensor

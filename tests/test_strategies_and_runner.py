@@ -1,5 +1,6 @@
 """Tests for classical and neural strategies, determinism, and runners."""
 
+import pytest
 import torch
 
 from neurols.core.group import GroupConfig
@@ -177,3 +178,40 @@ def test_emerging_selection_and_rollout() -> None:
     )
     assert traj.steps_taken.min().item() == 30
     assert traj.best_overall_fitness >= traj.initial_fitness.max().item()
+
+
+def test_multi_agent_group_max_fitness_score_retained() -> None:
+    """Verify a multi-agent group's score is the maximum fitness found over the entire run."""
+    from neurols.analysis.metrics import summarize_trajectory
+
+    problem = NKLandscape(n=12, k=3, seed=55)
+    # RandomWalk explores downhill too, so final_fitness < best_fitness in general
+    strat = RandomWalk(exploration_rate=0.8, seed=11)
+    group_cfg = GroupConfig(n_agents=4, share_info=True)
+    n_restarts = 3
+    traj = BatchedRunner(
+        problem=problem,
+        strategy=strat,
+        max_steps=25,
+        group_config=group_cfg,
+        record_history=True,
+    ).run(n_instances=1, n_restarts=n_restarts, seed=11)
+
+    # Check each group's retained best equals max across all agents and all steps in the run
+    step_bests = torch.stack(
+        [traj.initial_fitness] + [rec.current_fitness for rec in traj.step_history], dim=0
+    )  # (T+1, B)
+    true_agent_max = step_bests.max(dim=0).values  # (B,)
+    torch.testing.assert_close(traj.best_fitness, true_agent_max)
+
+    expected_group_bests = true_agent_max.view(n_restarts, 4).max(dim=-1).values  # (n_restarts,)
+    torch.testing.assert_close(traj.group_best_fitness, expected_group_bests)
+    assert traj.average_group_best_fitness == expected_group_bests.mean().item()
+
+    summary = traj.get_summary()
+    metrics_summary = summarize_trajectory(traj)
+    assert summary["mean_best_fitness"] == pytest.approx(expected_group_bests.mean().item())
+    assert metrics_summary["mean_best_fitness"] == pytest.approx(expected_group_bests.mean().item())
+    assert summary["max_best_fitness"] == pytest.approx(expected_group_bests.max().item())
+    assert summary["min_best_fitness"] == pytest.approx(expected_group_bests.min().item())
+    assert summary["mean_best_fitness"] >= summary["mean_individual_best_fitness"]

@@ -34,7 +34,7 @@ def test_feature_metadata_and_sampling() -> None:
 
     assert -1.0 <= sample_feature_value("delta", seed=42) <= 1.0
     assert sample_feature_value("current_locus", seed=42) in (0.0, 1.0)
-    assert sample_feature_value("peer_deltas_0", seed=42) in (-1.0, 1.0)
+    assert sample_feature_value("peer_deltas_0", seed=42) in (-1.0, 0.0, 1.0)
 
 
 def test_model_inspector_linear_mlp_invariant() -> None:

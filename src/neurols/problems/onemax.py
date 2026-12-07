@@ -58,16 +58,18 @@ class OneMax(BatchedProblem):
 
     def apply_moves(self, states: torch.Tensor, moves: torch.Tensor) -> torch.Tensor:
         orig_shape = states.shape
-        states_flat = states.view(-1, self.n).clone()
-        moves_flat = moves.view(-1).to(device=states_flat.device, dtype=torch.long)
+        states_flat = states.reshape(-1, self.n).clone()
+        moves_flat = moves.reshape(-1).to(device=states_flat.device, dtype=torch.long)
 
-        one_hot = torch.zeros_like(states_flat)
         valid = (moves_flat >= 0) & (moves_flat < self.n)
-        if valid.any():
-            one_hot[valid, moves_flat[valid]] = 1
+        if valid.all():
+            row_idx = torch.arange(states_flat.shape[0], device=states_flat.device)
+            states_flat[row_idx, moves_flat] ^= 1
+        elif valid.any():
+            row_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+            states_flat[row_idx, moves_flat[valid]] ^= 1
 
-        new_states = states_flat ^ one_hot
-        return new_states.view(orig_shape)
+        return states_flat.view(orig_shape)
 
     def compute_distances(self, states1: torch.Tensor, states2: torch.Tensor) -> torch.Tensor:
         if states1.device != states2.device:

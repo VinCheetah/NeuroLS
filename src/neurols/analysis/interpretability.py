@@ -253,7 +253,7 @@ def sample_feature_value(channel_name: str, seed: int | None = None) -> float:
     if info.is_binary:
         return float(rng.choice([0.0, 1.0]))
     if info.is_discrete:
-        return float(rng.choice([-1.0, 1.0]))
+        return float(rng.choice([-1.0, 0.0, 1.0]))
     if info.canonical_name == "delta":
         # Roughly normal around 0 with realistic spread
         val = rng.gauss(0.0, 0.15)
@@ -440,6 +440,17 @@ class ModelInspector:
             confidence_probability=prob,
         )
 
+    def _score_batch(self, feature_vectors: list[list[float]]) -> list[float]:
+        """Evaluate a batch of single-action feature vectors in one forward pass."""
+        first_param = next(self.strategy.policy.parameters(), None)
+        policy_device = first_param.device if first_param is not None else torch.device("cpu")
+        batch_tensor = torch.tensor(
+            feature_vectors, dtype=torch.float32, device=policy_device
+        ).unsqueeze(1)  # (P, 1, F)
+        with torch.no_grad():
+            out = self.strategy.policy(batch_tensor).squeeze(-1)  # (P,)
+        return [float(v) for v in out.detach().cpu().tolist()]
+
     def compute_sensitivity_curve(
         self,
         target_feature: str,
@@ -467,18 +478,29 @@ class ModelInspector:
             x_max = x_min + 1.0
 
         xs = np.linspace(x_min, x_max, num_points).tolist()
-        scores: list[float] = []
-
-        feat_copy = dict(base_features)
-        for x in xs:
-            feat_copy[target_feature] = x
-            res = self.evaluate_single_action(feat_copy)
-            scores.append(res.score)
-
         current_x = float(base_features.get(target_feature, info.default_val))
-        feat_copy[target_feature] = current_x
-        current_res = self.evaluate_single_action(feat_copy)
-        current_score = current_res.score
+        eps = 1e-4
+
+        base_vec = [float(base_features.get(name, 0.0)) for name in self.feature_names]
+        target_idx = (
+            self.feature_names.index(target_feature)
+            if target_feature in self.feature_names
+            else None
+        )
+
+        batch_vecs: list[list[float]] = []
+        for x in [*xs, current_x, current_x + eps, current_x - eps]:
+            vec = list(base_vec)
+            if target_idx is not None:
+                vec[target_idx] = float(x)
+            batch_vecs.append(vec)
+
+        all_scores = self._score_batch(batch_vecs)
+        scores = all_scores[:num_points]
+        current_score = all_scores[num_points]
+        s_plus = all_scores[num_points + 1]
+        s_minus = all_scores[num_points + 2]
+        local_grad = float((s_plus - s_minus) / (2.0 * eps))
 
         # Detect zero crossings
         zero_crossings: list[float] = []
@@ -493,14 +515,6 @@ class ModelInspector:
                     zero_crossings.append(float(root))
             elif abs(s1) < 1e-7 and not any(abs(xs[i] - z) < 1e-4 for z in zero_crossings):
                 zero_crossings.append(float(xs[i]))
-
-        # Finite difference local gradient at current operating point
-        eps = 1e-4
-        feat_copy[target_feature] = current_x + eps
-        s_plus = self.evaluate_single_action(feat_copy).score
-        feat_copy[target_feature] = current_x - eps
-        s_minus = self.evaluate_single_action(feat_copy).score
-        local_grad = float((s_plus - s_minus) / (2.0 * eps))
 
         diffs = np.diff(scores)
         is_monotonic = bool(np.all(diffs >= -1e-5) or np.all(diffs <= 1e-5))
@@ -540,23 +554,35 @@ class ModelInspector:
         grid_x = np.linspace(x1_min, x1_max, grid_size).tolist()
         grid_y = np.linspace(x2_min, x2_max, grid_size).tolist()
 
-        feat_copy = dict(base_features)
-        scores_grid: list[list[float]] = []
-
-        for y in grid_y:
-            row: list[float] = []
-            feat_copy[feat2] = y
-            for x in grid_x:
-                feat_copy[feat1] = x
-                s = self.evaluate_single_action(feat_copy).score
-                row.append(s)
-            scores_grid.append(row)
+        base_vec = [float(base_features.get(name, 0.0)) for name in self.feature_names]
+        idx1 = self.feature_names.index(feat1) if feat1 in self.feature_names else None
+        idx2 = self.feature_names.index(feat2) if feat2 in self.feature_names else None
 
         curr_x = float(base_features.get(feat1, info1.default_val))
         curr_y = float(base_features.get(feat2, info2.default_val))
-        feat_copy[feat1] = curr_x
-        feat_copy[feat2] = curr_y
-        curr_z = self.evaluate_single_action(feat_copy).score
+
+        batch_vecs: list[list[float]] = []
+        for y in grid_y:
+            for x in grid_x:
+                vec = list(base_vec)
+                if idx1 is not None:
+                    vec[idx1] = float(x)
+                if idx2 is not None:
+                    vec[idx2] = float(y)
+                batch_vecs.append(vec)
+
+        curr_vec = list(base_vec)
+        if idx1 is not None:
+            curr_vec[idx1] = curr_x
+        if idx2 is not None:
+            curr_vec[idx2] = curr_y
+        batch_vecs.append(curr_vec)
+
+        all_scores = self._score_batch(batch_vecs)
+        scores_grid = [
+            all_scores[row_i * grid_size : (row_i + 1) * grid_size] for row_i in range(grid_size)
+        ]
+        curr_z = all_scores[-1]
 
         frozen = {k: v for k, v in base_features.items() if k not in (feat1, feat2)}
 

@@ -71,9 +71,7 @@ class HillClimber(BaseStrategy):
         if self.stop_at_local_optimum:
             stop_mask = ~is_improving
             # For non-improving agents, set move to -1 (no-op)
-            chosen_moves = torch.where(
-                is_improving, best_moves, torch.tensor(-1, device=deltas.device)
-            )
+            chosen_moves = torch.where(is_improving, best_moves, -1)
         else:
             stop_mask = torch.zeros_like(is_improving)
             chosen_moves = best_moves

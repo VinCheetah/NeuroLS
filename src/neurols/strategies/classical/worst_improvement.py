@@ -67,19 +67,12 @@ class WorstImprovement(BaseStrategy):
         pos_mask = deltas > 0.0
         is_improving = pos_mask.any(dim=-1)
 
-        inf_fill = torch.tensor(float("inf"), device=deltas.device, dtype=deltas.dtype)
-        masked_deltas = torch.where(pos_mask, deltas, inf_fill)
+        masked_deltas = deltas.masked_fill(~pos_mask, float("inf"))
         worst_pos_deltas, worst_pos_moves = torch.min(masked_deltas, dim=-1)
 
-        chosen_moves = torch.where(
-            is_improving,
-            worst_pos_moves,
-            torch.tensor(-1, device=deltas.device, dtype=torch.int64),
-        )
+        chosen_moves = torch.where(is_improving, worst_pos_moves, -1)
         stop_mask = ~is_improving if self.stop_at_local_optimum else torch.zeros_like(is_improving)
-        min_pos_delta = torch.where(
-            is_improving, worst_pos_deltas, torch.zeros_like(worst_pos_deltas)
-        )
+        min_pos_delta = torch.where(is_improving, worst_pos_deltas, 0.0)
 
         return MoveResult(
             chosen_moves=chosen_moves,

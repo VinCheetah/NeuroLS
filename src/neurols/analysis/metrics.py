@@ -38,8 +38,12 @@ def compute_success_rate(
 
 
 def summarize_trajectory(traj: Trajectory) -> dict[str, float]:
-    """Compute aggregate benchmark metrics for a single trajectory run."""
-    best_arr = traj.best_fitness.detach().cpu().numpy()
+    """Compute aggregate benchmark metrics for a single trajectory run.
+
+    For multi-agent runs (n_agents > 1), each group's score is the maximum fitness
+    discovered by any agent in that group throughout the entire run.
+    """
+    best_arr = traj.group_best_fitness.detach().cpu().numpy()
     steps_arr = traj.steps_taken.detach().cpu().numpy()
     auc_val = compute_auc(traj.mean_fitness_history)
 

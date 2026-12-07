@@ -1089,7 +1089,7 @@ def plot_final_fitness_boxplots(
     fig, ax = plt.subplots(figsize=(8.5, 5.0), dpi=150)
 
     names = list(trajectories.keys())
-    data = [traj.best_fitness.detach().cpu().numpy() for traj in trajectories.values()]
+    data = [traj.group_best_fitness.detach().cpu().numpy() for traj in trajectories.values()]
 
     bplot = ax.boxplot(
         data,
@@ -1998,14 +1998,16 @@ def plot_benchmark_dashboard(
             and getattr(traj.step_history[0], "best_fitness", None) is not None
             and traj.step_history[0].best_fitness.ndim > 0
         ):
-            b_means = np.array([rec.best_fitness.mean().item() for rec in traj.step_history])
+            m = traj.get_n_agents()
+            step_bests = [
+                rec.best_fitness.view(-1, m).max(dim=-1).values
+                if m > 1 and rec.best_fitness.numel() % m == 0
+                else rec.best_fitness
+                for rec in traj.step_history
+            ]
+            b_means = np.array([b.mean().item() for b in step_bests])
             b_stds = np.array(
-                [
-                    rec.best_fitness.std(unbiased=False).item()
-                    if rec.best_fitness.numel() > 1
-                    else 0.0
-                    for rec in traj.step_history
-                ]
+                [b.std(unbiased=False).item() if b.numel() > 1 else 0.0 for b in step_bests]
             )
             steps = np.arange(len(b_means))
             ax1.plot(steps, b_means, label=f"{lbl} ({b_means[-1]:.3f})", color=color, linewidth=2.0)
@@ -2045,7 +2047,7 @@ def plot_benchmark_dashboard(
 
     # Panel 3: Final fitness boxplots
     names = list(trajectories.keys())
-    data = [traj.best_fitness.detach().cpu().numpy() for traj in trajectories.values()]
+    data = [traj.group_best_fitness.detach().cpu().numpy() for traj in trajectories.values()]
     bplot = ax3.boxplot(
         data,
         tick_labels=names,

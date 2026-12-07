@@ -46,19 +46,23 @@ def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
     )
 
     sorted_vals, sorted_action = delta_fitness.sort(dim=-1, descending=False)
-    ranked_delta = torch.zeros((B, N), dtype=torch.float32, device=device)
+    ranked_delta = torch.empty((B, N), dtype=torch.float32, device=device)
 
     if N > 1 and (sorted_vals[:, 1:] == sorted_vals[:, :-1]).any():
-        # Average ranks across tied delta values to preserve permutation equivariance
-        row_ranks = normalized_rank.clone()
-        for b in range(B):
-            if (sorted_vals[b, 1:] == sorted_vals[b, :-1]).any():
-                _, inv, counts = torch.unique_consecutive(
-                    sorted_vals[b], return_inverse=True, return_counts=True
-                )
-                sums = torch.zeros(counts.shape[0], dtype=torch.float32, device=device)
-                sums.scatter_add_(0, inv, normalized_rank[b])
-                row_ranks[b] = (sums / counts.float())[inv]
+        # Vectorized tie-averaging exploiting linearity of normalized_rank within each sign region
+        same_adj = sorted_vals[:, 1:] == sorted_vals[:, :-1]
+        false_col = torch.zeros((B, 1), dtype=torch.bool, device=device)
+        eq_prev = torch.cat([false_col, same_adj], dim=1)
+        eq_next = torch.cat([same_adj, false_col], dim=1)
+        idx = torch.arange(N, device=device, dtype=torch.int64).unsqueeze(0).expand(B, N)
+        left = torch.where(~eq_prev, idx, 0).cummax(dim=1).values
+        right = (N - 1) - (
+            torch.where(~eq_next, (N - 1) - idx, 0)
+            .flip(dims=(1,))
+            .cummax(dim=1)
+            .values.flip(dims=(1,))
+        )
+        row_ranks = 0.5 * (normalized_rank.gather(1, left) + normalized_rank.gather(1, right))
         ranked_delta.scatter_(1, sorted_action, row_ranks)
     else:
         ranked_delta.scatter_(1, sorted_action, normalized_rank)
@@ -72,58 +76,55 @@ def compute_action_peer_deltas(
     group_metrics: GroupMetrics | None = None,
     current_fitness: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute action-specific peer distance changes (+1 / -1) for each candidate 1-bit flip.
+    """Compute action-specific peer distance changes (-1 / 0 / +1) for each candidate 1-bit flip.
 
-    For each candidate bit flip j in {0, ..., N-1} and peer m:
-    - Flipping bit j increases distance to peer m by +1 if x_m[j] == x_self[j].
-    - Flipping bit j decreases distance to peer m by -1 if x_m[j] != x_self[j].
-
-    Peers are canonically ordered by descending current fitness (best peer first) to provide
-    a consistent, permutation-invariant semantic representation.
+    For each candidate bit flip j in {0, ..., N-1} and each of the M agents in the group
+    (canonically ordered by descending current fitness, best agent first):
+    - 0.0 if the entry corresponds to the agent itself (revealing its rank position in the group).
+    - -1.0 if x_m[j] != x_self[j] (flipping bit j decreases distance to agent m).
+    - +1.0 if x_m[j] == x_self[j] (flipping bit j increases distance to agent m).
     """
     B, N = states.shape
     device = states.device
 
     if group_ctx is None or group_ctx.n_agents <= 1 or not group_ctx.config.share_info:
-        n_peers = max(group_ctx.n_agents - 1 if group_ctx is not None else 1, 1)
-        zeros_peers = torch.zeros((B, N, n_peers), device=device, dtype=torch.float32)
+        n_cols = group_ctx.n_agents if group_ctx is not None and group_ctx.n_agents > 1 else 1
+        zeros_peers = torch.zeros((B, N, n_cols), device=device, dtype=torch.float32)
         zeros_net = torch.zeros((B, N, 1), device=device, dtype=torch.float32)
         return zeros_peers, zeros_net
 
-    G = group_ctx.n_groups
     M = group_ctx.n_agents
+    if B % M != 0:
+        raise ValueError(f"Batch size B={B} must be divisible by n_agents M={M}")
+    G = B // M
     D = N
-    states_grouped = states.view(G, M, D)
+    states_grouped = states.reshape(G, M, D)
 
-    eye = torch.eye(M, device=device, dtype=torch.bool).unsqueeze(0)
-
-    if group_metrics is not None and group_metrics.ordered_peer_indices.shape[-1] == M - 1:
-        ordered_peer_idx = group_metrics.ordered_peer_indices.view(G, M, M - 1)
-    elif current_fitness is not None and sort_peers:
-        fitness_grouped = current_fitness.view(G, M)
-        peer_fit_matrix = fitness_grouped.unsqueeze(1).expand(G, M, M).clone()
-        peer_fit_masked = peer_fit_matrix.masked_fill(eye, -float("inf"))
-        _, sorted_peer_idx = peer_fit_masked.sort(dim=-1, descending=True)
-        ordered_peer_idx = sorted_peer_idx[:, :, : M - 1]
+    if sort_peers and group_metrics is not None and group_metrics.ordered_agent_indices.shape[-1] == M:
+        ordered_idx = group_metrics.ordered_agent_indices.reshape(G, M, M)[:, 0, :]  # (G, M)
+    elif sort_peers and current_fitness is not None:
+        fitness_grouped = current_fitness.reshape(G, M)
+        _, ordered_idx = fitness_grouped.sort(dim=-1, descending=True, stable=True)  # (G, M)
     else:
-        ordered_peer_idx = (
-            torch.arange(M, device=device).expand(G, M, M).masked_select(~eye).view(G, M, M - 1)
-        )
+        ordered_idx = torch.arange(M, device=device).unsqueeze(0).expand(G, M)
 
-    gather_idx = ordered_peer_idx.unsqueeze(-1).expand(G, M, M - 1, D)
-    ordered_peer_states = torch.gather(
-        states_grouped.unsqueeze(1).expand(G, M, M, D), dim=2, index=gather_idx
-    )
+    ordered_states = torch.gather(
+        states_grouped, dim=1, index=ordered_idx.unsqueeze(-1).expand(G, M, D)
+    )  # (G, M, D)
 
-    diff = states_grouped.unsqueeze(2) != ordered_peer_states  # (G, M, M - 1, D)
-    peer_deltas_raw = torch.where(diff, -1.0, 1.0)  # (G, M, M - 1, D)
+    diff = states_grouped.unsqueeze(2) != ordered_states.unsqueeze(1)  # (G, M, M, D)
+    peer_deltas_raw = torch.where(diff, -1.0, 1.0)  # (G, M, M, D)
 
-    peer_deltas = peer_deltas_raw.permute(0, 1, 3, 2).reshape(B, N, M - 1)
+    arange_m = torch.arange(M, device=device).view(1, M, 1)
+    self_mask = ordered_idx.unsqueeze(1) == arange_m  # (G, M, M)
+    peer_deltas_raw.masked_fill_(self_mask.unsqueeze(-1), 0.0)
 
-    if group_metrics is None and current_fitness is None and sort_peers and (M - 1) > 1:
+    peer_deltas = peer_deltas_raw.permute(0, 1, 3, 2).reshape(B, N, M)
+
+    if group_metrics is None and current_fitness is None and sort_peers and M > 1:
         peer_deltas, _ = peer_deltas.sort(dim=-1, descending=False)
 
-    net_peer_delta = peer_deltas.mean(dim=-1, keepdim=True)
+    net_peer_delta = peer_deltas.sum(dim=-1, keepdim=True) / float(M - 1)
     return peer_deltas, net_peer_delta
 
 
@@ -170,10 +171,10 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
     "peer_deltas": FeatureDescriptor(
         name="peer_deltas",
         category="action",
-        description="(M - 1) distance changes in {-1, +1} towards each peer (ordered by peer fitness)",
-        formula="-1 if x_i[j] != x_peer[j] else +1",
+        description="M distance changes in {-1, 0, +1} towards each agent in group (ordered by current fitness; 0 for self)",
+        formula="0 if self, -1 if x_i[j] != x_m[j] else +1",
         is_multi_agent=True,
-        dim_fn=lambda m: max(m - 1, 0),
+        dim_fn=lambda m: m,
     ),
     "net_peer_delta": FeatureDescriptor(
         name="net_peer_delta",
@@ -500,29 +501,44 @@ class FeatureExtractor:
                     cached_ranks = compute_normalized_ranks(deltas).unsqueeze(-1)
                 feature_tensors.append(cached_ranks)
 
-            elif feat in ("peer_deltas", "net_peer_delta"):
-                if cached_peer_deltas is None and sharing_enabled:
-                    cached_peer_deltas, cached_net_peer_delta = compute_action_peer_deltas(
-                        states=states,
-                        group_ctx=group_ctx,
-                        sort_peers=True,
-                        group_metrics=group_metrics,
-                        current_fitness=current_fitness,
+            elif feat == "peer_deltas":
+                if sharing_enabled:
+                    if cached_peer_deltas is None:
+                        cached_peer_deltas, cached_net_peer_delta = compute_action_peer_deltas(
+                            states=states,
+                            group_ctx=group_ctx,
+                            sort_peers=True,
+                            group_metrics=group_metrics,
+                            current_fitness=current_fitness,
+                        )
+                    feature_tensors.append(cached_peer_deltas)
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, dim), device=device, dtype=torch.float32)
                     )
-                if feat == "peer_deltas":
-                    if sharing_enabled and cached_peer_deltas is not None:
-                        feature_tensors.append(cached_peer_deltas)
-                    else:
-                        feature_tensors.append(
-                            torch.zeros((B, N, dim), device=device, dtype=torch.float32)
-                        )
-                elif feat == "net_peer_delta":
-                    if sharing_enabled and cached_net_peer_delta is not None:
-                        feature_tensors.append(cached_net_peer_delta)
-                    else:
-                        feature_tensors.append(
-                            torch.zeros((B, N, 1), device=device, dtype=torch.float32)
-                        )
+
+            elif feat == "net_peer_delta":
+                if sharing_enabled:
+                    if cached_net_peer_delta is None:
+                        if group_metrics is not None:
+                            # O(B * N) exact computation via others_barycentre for binary states
+                            cached_net_peer_delta = (
+                                (2.0 * states.float() - 1.0)
+                                * (2.0 * group_metrics.others_barycentre - 1.0)
+                            ).unsqueeze(-1)
+                        else:
+                            cached_peer_deltas, cached_net_peer_delta = compute_action_peer_deltas(
+                                states=states,
+                                group_ctx=group_ctx,
+                                sort_peers=True,
+                                group_metrics=group_metrics,
+                                current_fitness=current_fitness,
+                            )
+                    feature_tensors.append(cached_net_peer_delta)
+                else:
+                    feature_tensors.append(
+                        torch.zeros((B, N, 1), device=device, dtype=torch.float32)
+                    )
 
             elif feat == "group_mean_locus":
                 if sharing_enabled and group_metrics is not None:

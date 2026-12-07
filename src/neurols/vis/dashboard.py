@@ -430,10 +430,11 @@ with tab_control:
                             help=f"Formule: {info.formula}",
                         )
                     elif info.is_discrete:
+                        discrete_idx = 0 if cur_val < -0.5 else (1 if cur_val < 0.5 else 2)
                         val = st.radio(
                             f"{f_name} : {info.description}",
-                            options=[-1.0, 1.0],
-                            index=0 if cur_val <= 0.0 else 1,
+                            options=[-1.0, 0.0, 1.0],
+                            index=discrete_idx,
                             horizontal=True,
                             key=f"slider_{f_name}",
                             help=f"Formule: {info.formula}",

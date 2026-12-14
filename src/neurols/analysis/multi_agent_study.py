@@ -52,7 +52,7 @@ class ModelSpec:
     model_type: Literal["neural", "classical"] = "neural"
     policy_type: str = "mlp"
     features: str | list[str] | None = None
-    hidden_layers: tuple[int, ...] = (10, 5)
+    hidden_layers: tuple[int, ...] = (5, 5, 5)
     n_agents: int = 1
     description: str = ""
 

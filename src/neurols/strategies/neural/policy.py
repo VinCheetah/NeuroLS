@@ -125,8 +125,7 @@ def InvariantModule(
             mean_out = self._mean_module(*red_inputs)
 
             if self._rescale:
-                n = inputs[0].shape[1] if inputs and inputs[0].dim() > 1 else 1
-                return (n * ind_out / (n + 1)) + (mean_out / (n + 1))
+                return 0.5 * (ind_out + mean_out)
             return ind_out + mean_out
 
         def reset_parameters(self) -> None:
@@ -139,20 +138,46 @@ def InvariantModule(
 
 
 class LinearScorer(BaseNeuralPolicy):
-    """Interpretable linear policy scoring candidate moves: z_j = w^T x_j + b."""
+    """Interpretable bias-free linear policy scoring candidate moves: z_j = w^T x_j.
+
+    A scalar bias is omitted because any constant shift cancels out identically
+    under argmax and softmax move selection.
+    """
 
     def __init__(self, num_features: int) -> None:
         super().__init__()
         self.num_features = num_features
-        self.linear = nn.Linear(num_features, 1, bias=True)
+        self.linear = nn.Linear(num_features, 1, bias=False)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return self.linear(features.float()).squeeze(-1)
+
+    def set_flat_weights(self, flat_weights: np.ndarray) -> None:
+        """Load flat parameter vector, gracefully ignoring legacy trailing bias if present."""
+        arr = np.asarray(flat_weights)
+        if arr.size == self.num_features + 1:
+            arr = arr[: self.num_features]
+        super().set_flat_weights(arr)
 
     def get_feature_weights(self, feature_names: list[str]) -> dict[str, float]:
         """Return a mapping of feature names to their learned linear weights."""
         weights = self.linear.weight.squeeze(0).detach().cpu().numpy()
         return {name: float(w) for name, w in zip(feature_names, weights, strict=False)}
+
+    def get_normalized_feature_weights(self, feature_names: list[str]) -> dict[str, float]:
+        """Return L1-normalized effective weights (zeroing action-constant features).
+
+        Since argmax(w^T x_j) is scale-invariant and invariant to action-constant shifts,
+        L1-normalized action weights allow direct cross-model comparison.
+        """
+        from neurols.strategies.neural.features import is_constant_over_actions
+
+        raw = self.get_feature_weights(feature_names)
+        effective = {k: (0.0 if is_constant_over_actions(k) else v) for k, v in raw.items()}
+        norm = sum(abs(v) for v in effective.values())
+        if norm <= 1e-12:
+            return effective
+        return {k: v / norm for k, v in effective.items()}
 
     def reset_parameters(self) -> None:
         self.linear.reset_parameters()
@@ -202,8 +227,12 @@ class InvariantNNet(BaseNeuralPolicy):
         invariant_linear = InvariantModule(nn.Linear, remix=self.remix, rescale=self.rescale)
         layers: list[nn.Module] = []
         for i in range(len(self.layers_size) - 1):
-            layers.append(invariant_linear(self.layers_size[i], self.layers_size[i + 1]))
-            if i != len(self.layers_size) - 2:
+            is_last = i == len(self.layers_size) - 2
+            if is_last:
+                # Final scalar output: a global mean shift cancels out in argmax/softmax
+                layers.append(nn.Linear(self.layers_size[i], self.layers_size[i + 1], bias=False))
+            else:
+                layers.append(invariant_linear(self.layers_size[i], self.layers_size[i + 1]))
                 layers.append(nn.Tanh())
 
         self.layers = nn.Sequential(*layers)

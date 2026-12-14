@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -86,7 +87,7 @@ from neurols.cli.helpers import (
 from neurols.core.device import format_device, resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.runner import BatchedRunner
-from neurols.problems.nk_landscape import NKLandscape
+from neurols.problems.nk_landscape import MultiNKLandscape, NKLandscape
 from neurols.strategies.neural import (
     FEATURE_GROUPS,
     FEATURE_REGISTRY,
@@ -94,6 +95,7 @@ from neurols.strategies.neural import (
     LinearScorer,
     NeuralLocalSearchStrategy,
 )
+from neurols.strategies.neural.features import is_constant_over_actions
 from neurols.strategies.registry import (
     format_strategy_name,
     parse_hidden_layers,
@@ -114,6 +116,27 @@ app = typer.Typer(
     add_completion=True,
 )
 console = Console()
+
+
+def _make_nk_problem(
+    n: int,
+    k: int,
+    topology: str,
+    seed: int,
+    device: Any,
+    n_instances: int = 1,
+) -> NKLandscape | MultiNKLandscape:
+    """Create a single NKLandscape or a MultiNKLandscape when n_instances > 1."""
+    if n_instances > 1:
+        return MultiNKLandscape(
+            n_instances=n_instances,
+            n=n,
+            k=k,
+            interaction_type=topology,
+            base_seed=seed,
+            device=device,
+        )
+    return NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=device)
 
 
 # ============================================================================
@@ -289,6 +312,11 @@ def train(
     sigma0: Sigma0Option = 0.5,
     agents: NbAgentsOption = 1,
     shared_info: SharedInfoOption = True,
+    n_instances: int = typer.Option(
+        1,
+        "--n-instances",
+        help="Number of NK Landscape instances to train on (>1 uses MultiNKLandscape).",
+    ),
     exp_name: str = typer.Option(
         "default_experiment",
         "--exp-name",
@@ -312,7 +340,9 @@ def train(
     feat_desc = f"Features: [yellow]{features}[/yellow]" if features else "Default Features"
     assigned_name = format_strategy_name(model_name or f"{policy_type}_N{n}_K{k}", agents)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
+    problem = _make_nk_problem(
+        n=n, k=k, topology=topology, seed=seed, device=resolved_device, n_instances=n_instances
+    )
     group_cfg = GroupConfig(n_agents=agents, share_info=shared_info)
     strategy = NeuralLocalSearchStrategy(
         policy_type=policy_type,  # type: ignore[arg-type]
@@ -325,6 +355,11 @@ def train(
         device=resolved_device,
     )
 
+    # Evaluate HillClimber baseline on the exact same validation states & seed as CMAESOptimizer
+    val_restarts = max(eval_restarts * 2, 16)
+    val_seed = seed + 999999
+    g_val = torch.Generator(device=resolved_device).manual_seed(val_seed)
+    val_states = problem.sample_initial_states((n_instances * val_restarts * agents,), generator=g_val)
     hc_runner = BatchedRunner(
         problem=problem,
         strategy=resolve_strategy("HillClimber", device=resolved_device),
@@ -332,7 +367,12 @@ def train(
         group_config=group_cfg,
         device=resolved_device,
     )
-    hc_traj = hc_runner.run(n_restarts=eval_restarts, seed=seed)
+    hc_traj = hc_runner.run(
+        n_instances=n_instances,
+        n_restarts=val_restarts,
+        initial_states=val_states.clone(),
+        seed=val_seed,
+    )
     hc_baseline = hc_traj.average_group_best_fitness
 
     console.print(
@@ -433,27 +473,40 @@ def train(
     if isinstance(strategy.policy, LinearScorer):
         feat_names = strategy.feature_config.get_feature_names(agents)
         weights_map = strategy.policy.get_feature_weights(feat_names)
-        total_abs = sum(abs(v) for v in weights_map.values()) or 1.0
+        norm_map = strategy.policy.get_normalized_feature_weights(feat_names)
         w_table = Table(
-            title="Learned Policy Profile (LinearScorer, sorted by |weight|)",
+            title="Learned Policy Profile (LinearScorer, L1-normalized effective weights)",
             border_style="cyan",
         )
         w_table.add_column("Feature Channel", style="bold white")
-        w_table.add_column("Weight", justify="right", style="bold cyan")
-        w_table.add_column("Share", justify="right", style="magenta")
+        w_table.add_column("Raw Weight", justify="right", style="cyan")
+        w_table.add_column("Effective Share", justify="right", style="magenta")
         w_table.add_column("Effect", style="dim")
-        for f_name, w_val in sorted(weights_map.items(), key=lambda kv: abs(kv[1]), reverse=True):
-            share_pct = 100.0 * abs(w_val) / total_abs
-            effect = "[green]favors higher[/green]" if w_val >= 0 else "[red]penalizes higher[/red]"
-            w_table.add_row(f_name, f"{w_val:+.4f}", f"{share_pct:.1f}%", effect)
+        for f_name, w_val in sorted(
+            weights_map.items(),
+            key=lambda kv: abs(norm_map.get(kv[0], 0.0)),
+            reverse=True,
+        ):
+            if is_constant_over_actions(f_name):
+                w_table.add_row(
+                    f_name,
+                    f"{w_val:+.4f}",
+                    "[dim]0.0%[/dim]",
+                    "[dim]constant over moves (no effect in argmax)[/dim]",
+                )
+            else:
+                share_pct = 100.0 * abs(norm_map.get(f_name, 0.0))
+                effect = "[green]favors higher[/green]" if w_val >= 0 else "[red]penalizes higher[/red]"
+                w_table.add_row(f_name, f"{w_val:+.4f}", f"{share_pct:.1f}%", effect)
         console.print(w_table)
     else:
         try:
-            sample_states = problem.sample_initial_states((max(4, agents * 2),))
+            n_groups_sens = max(2, (4 + agents - 1) // agents)
+            sample_states = problem.sample_initial_states((n_groups_sens * agents,))
             sens_map = compute_feature_sensitivities(strategy, sample_states, problem)
             total_sens = sum(sens_map.values()) or 1.0
             s_table = Table(
-                title=f"Learned Policy Sensitivity ({policy_type}, |∂score/∂x|)",
+                title=f"Learned Policy Sensitivity ({policy_type}, |∂log π(a*)/∂x|)",
                 border_style="cyan",
             )
             s_table.add_column("Feature Channel", style="bold white")
@@ -533,6 +586,11 @@ def benchmark(
     budget: NbBudgetOption = None,
     max_time: NbTimeOption = None,
     restarts: NbRestartsOption = 20,
+    n_instances: int = typer.Option(
+        1,
+        "--n-instances",
+        help="Number of NK Landscape instances to evaluate/train on (>1 uses MultiNKLandscape).",
+    ),
     agents: str = typer.Option(
         "1",
         "--agents",
@@ -588,7 +646,9 @@ def benchmark(
     )
     print_device_status(console, resolved_device)
 
-    problem = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
+    problem = _make_nk_problem(
+        n=n, k=k, topology=topology, seed=seed, device=resolved_device, n_instances=n_instances
+    )
     stopping_criteria = build_stopping_criteria(steps, budget, max_time)
 
     if custom_items:
@@ -617,6 +677,7 @@ def benchmark(
             n=n,
             k=k,
             topology=topology,
+            n_instances=n_instances,
             restarts=restarts,
             stopping_criteria=stopping_criteria,
             train_nn=train_nn,
@@ -675,8 +736,13 @@ def benchmark(
         )
 
         if train_nn and train_generations > 0:
-            train_problem = NKLandscape(
-                n=n, k=k, interaction_type=topology, seed=seed + 1000, device=resolved_device
+            train_problem = _make_nk_problem(
+                n=n,
+                k=k,
+                topology=topology,
+                seed=seed + 1000,
+                device=resolved_device,
+                n_instances=n_instances,
             )
             train_res, _ = run_cma_training(
                 console=console,
@@ -790,28 +856,65 @@ def benchmark(
             device=resolved_device,
         )
 
+    result.save(output_dir / "comparison_results.json")
+
     table = Table(
         title=f"Benchmark Results: NK(N={n}, K={k}, Preset={preset})", border_style="green"
     )
     table.add_column("Rank", style="bold yellow", justify="center")
-    table.add_column("Strategy", style="bold white")
-    table.add_column("Mean Best Fit", justify="right", style="cyan")
-    table.add_column("Std Fit", justify="right", style="dim")
-    table.add_column("Max Fit", justify="right", style="green")
+    table.add_column("Strategy", style="bold white", no_wrap=True)
+    table.add_column("Mean Best", justify="right", style="cyan")
+    table.add_column("Std", justify="right", style="dim")
+    table.add_column("Avg Rank", justify="right", style="yellow")
+    table.add_column("1st%", justify="right", style="green")
+    table.add_column("p vs #1", justify="right", style="dim")
     table.add_column("AUC", justify="right", style="magenta")
-    table.add_column("Mean Steps", justify="right", style="white")
+    table.add_column("Steps", justify="right", style="white")
 
     for rank, row in enumerate(result.summary_table, 1):
+        m_rank = row.get("mean_rank")
+        f_rate = row.get("first_place_rate")
+        s_rate = row.get("strict_first_place_rate")
+        p_val = row.get("p_value_vs_best")
+        rank_str = f"{m_rank:.2f}" if m_rank is not None else "—"
+        if f_rate is not None:
+            rate_str = f"{100.0 * f_rate:.0f}%"
+            if s_rate is not None and abs(f_rate - s_rate) > 1e-6:
+                rate_str += f" ({100.0 * s_rate:.0f}% strict)"
+            if row.get("always_first"):
+                rate_str = f"[bold green]{rate_str} ★[/bold green]"
+        else:
+            rate_str = "—"
+        p_str = "ref" if rank == 1 else (f"{p_val:.3f}" if p_val is not None else "—")
         table.add_row(
             str(rank),
             row["strategy"],
             f"{row['mean_best_fitness']:.4f}",
             f"{row['std_best_fitness']:.4f}",
-            f"{row['max_best_fitness']:.4f}",
+            rank_str,
+            rate_str,
+            p_str,
             f"{row['auc_fitness']:.4f}",
             f"{row['mean_steps']:.1f}",
         )
     console.print(table)
+
+    # Display paired head-to-head highlights when >= 2 strategies were compared on identical starts
+    pr = result.paired_rankings
+    if pr and pr.get("n_runs", 0) > 0 and len(result.summary_table) >= 2:
+        n_paired = pr["n_runs"]
+        top1 = result.summary_table[0]["strategy"]
+        top2 = result.summary_table[1]["strategy"]
+        h2h = pr.get("pairwise", {}).get(top1, {}).get(top2)
+        if h2h:
+            sig_tag = " (p < 0.05 ✓)" if h2h["p_value"] < 0.05 else f" (p = {h2h['p_value']:.3f})"
+            console.print(
+                f"[bold cyan]Paired starts ({n_paired}):[/bold cyan] "
+                f"[bold white]{top1}[/bold white] vs [white]{top2}[/white]: "
+                f"[green]{h2h['wins']}W[/green] / [yellow]{h2h['ties']}T[/yellow] / [red]{h2h['losses']}L[/red] "
+                f"(Δ = {h2h['mean_diff']:+.4f}){sig_tag} | "
+                f"Saved: [dim]{output_dir / 'comparison_results.json'}[/dim]"
+            )
 
     if plot:
         selected = save_benchmark_plots(
@@ -871,6 +974,7 @@ def _run_multiagent_sweep(
     n: int,
     k: int,
     topology: str,
+    n_instances: int = 1,
     restarts: int,
     stopping_criteria: Any,
     train_nn: bool,
@@ -886,9 +990,16 @@ def _run_multiagent_sweep(
 ) -> None:
     """Execute a multi-agent sweep benchmark and display the leaderboard."""
     resolved_device = resolve_device(device)
-    train_prob = NKLandscape(n=n, k=k, interaction_type=topology, seed=seed, device=resolved_device)
-    test_prob = NKLandscape(
-        n=n, k=k, interaction_type=topology, seed=seed + 500, device=resolved_device
+    train_prob = _make_nk_problem(
+        n=n, k=k, topology=topology, seed=seed, device=resolved_device, n_instances=n_instances
+    )
+    test_prob = _make_nk_problem(
+        n=n,
+        k=k,
+        topology=topology,
+        seed=seed + 500,
+        device=resolved_device,
+        n_instances=n_instances,
     )
     ma_study = MultiAgentStudy(
         train_problem=train_prob,
@@ -954,20 +1065,30 @@ def _run_multiagent_sweep(
         )
 
     table = Table(title="Multi-Agent Study Leaderboard", border_style="green")
-    table.add_column("Model", style="bold white")
-    table.add_column("Agents (M)", justify="center", style="yellow")
-    table.add_column("Sharing", justify="center", style="cyan")
-    table.add_column("Mean Team Best", justify="right", style="bold green")
-    table.add_column("Std Best", justify="right", style="dim")
-    table.add_column("Mean Steps", justify="right", style="white")
+    table.add_column("Model", style="bold white", no_wrap=True)
+    table.add_column("M", justify="center", style="yellow")
+    table.add_column("Share", justify="center", style="cyan")
+    table.add_column("Team Best", justify="right", style="bold green")
+    table.add_column("Std", justify="right", style="dim")
+    table.add_column("Avg Rank", justify="right", style="yellow")
+    table.add_column("1st%", justify="right", style="green")
+    table.add_column("Steps", justify="right", style="white")
 
     for r in study_result.records:
+        mr_str = f"{r.mean_rank:.2f}" if r.mean_rank is not None else "—"
+        fr_str = (
+            f"{100.0 * r.first_place_rate:.0f}%" + (" ★" if r.always_first else "")
+            if r.first_place_rate is not None
+            else "—"
+        )
         table.add_row(
             r.model_name,
             str(r.n_agents),
             "✓" if r.share_info else "✗",
             f"{r.mean_team_best_fitness:.4f}",
             f"{r.std_team_best_fitness:.4f}",
+            mr_str,
+            fr_str,
             f"{r.mean_steps:.1f}",
         )
     console.print(table)
@@ -1022,7 +1143,7 @@ def explore(
     agents: NbAgentsOption = 1,
     shared_info: SharedInfoOption = True,
     reduction: str = typer.Option(
-        "pca", "--reduction", help="Dimensionality reduction method ('pca' or 'mds')."
+        "mds", "--reduction", help="Dimensionality reduction method ('mds' [Hamming Metric MDS] or 'pca')."
     ),
     plots: PlotsOption = None,
     plot: PlotOption = True,

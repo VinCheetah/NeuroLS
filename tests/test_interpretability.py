@@ -94,6 +94,52 @@ def test_sensitivity_curve_and_surface() -> None:
     assert len(surf.scores_grid) == 5
     assert len(surf.scores_grid[0]) == 5
 
+    multi_curves = inspector.compute_sensitivity_curves(
+        target_feature="delta",
+        base_features=defs,
+        series_configs=[
+            ("ranked=-1", {"ranked_delta": -1.0}),
+            ("ranked=0", {"ranked_delta": 0.0}),
+            ("ranked=+1", {"ranked_delta": 1.0}),
+        ],
+        min_val=-1.0,
+        max_val=1.0,
+        num_points=21,
+    )
+    assert len(multi_curves.curves) == 3
+    assert all(len(c.scores) == 21 for c in multi_curves.curves)
+    assert all(len(c.zero_crossings) >= 1 for c in multi_curves.curves)
+
+    multi_surf = inspector.compute_sensitivity_surfaces(
+        feat1="delta",
+        feat2="ranked_delta",
+        base_features=defs,
+        slice_configs=[("base", {})],
+        grid_size_x=6,
+        explicit_y=[-1.0, 0.0, 1.0],
+    )
+    assert len(multi_surf.slices) == 1
+    assert multi_surf.grid_y == [-1.0, 0.0, 1.0]
+    assert len(multi_surf.slices[0].scores_grid) == 3
+    assert len(multi_surf.slices[0].scores_grid[0]) == 6
+
+
+def test_supports_agent_count_and_signed_gradients() -> None:
+    strat_fixed = NeuralLocalSearchStrategy(
+        policy_type="mlp", features="ranked_delta,peer_deltas", n_agents=3
+    )
+    insp_fixed = ModelInspector(strat_fixed, n_agents=3)
+    assert insp_fixed.supports_agent_count(3) is True
+    assert insp_fixed.supports_agent_count(4) is False
+
+    eval_res = insp_fixed.evaluate_single_action(insp_fixed.get_default_feature_vector())
+    assert eval_res.signed_gradients is not None
+    assert set(eval_res.signed_gradients.keys()) == set(insp_fixed.feature_names)
+
+    strat_indep = NeuralLocalSearchStrategy(policy_type="mlp", features="ranked_delta", n_agents=1)
+    insp_indep = ModelInspector(strat_indep, n_agents=1)
+    assert insp_indep.supports_agent_count(5) is True
+
 
 def test_real_nk_session_single_and_multi_agent() -> None:
     strat_1 = NeuralLocalSearchStrategy(policy_type="linear", features="delta,ranked_delta")
@@ -222,3 +268,56 @@ def test_interpret_dashboard_discovers_experiment_checkpoints(tmp_path, monkeypa
     assert not at.exception
     select_options = at.sidebar.selectbox[0].options
     assert any("benchmark_trained/ranked_M1" in opt for opt in select_options)
+
+
+def test_interpret_dashboard_restores_manifest_and_multiagent(tmp_path, monkeypatch) -> None:
+    import numpy as np
+    from streamlit.testing.v1 import AppTest
+
+    from neurols.training.base import TrainResult
+    from neurols.training.registry import save_model_checkpoint
+
+    exp_ckpts = tmp_path / "experiments" / "peer_study" / "checkpoints"
+    strat = NeuralLocalSearchStrategy(
+        policy_type="mlp",
+        features=["ranked_delta", "peer_deltas"],
+        hidden_layers=(8, 4),
+        n_agents=3,
+    )
+    weights = np.ones(strat.policy.num_parameters, dtype=np.float32) * 0.05
+    strat.set_weights_vector(weights)
+    train_res = TrainResult(
+        best_weights=weights,
+        best_fitness=0.81,
+        history=[],
+        total_generations=10,
+        total_evaluations=100,
+        total_time_seconds=1.0,
+    )
+    save_model_checkpoint(
+        strategy=strat,
+        train_result=train_res,
+        experiment_name="multiagent_study",
+        model_name="peer_M3",
+        problem_config={"n": 24, "k": 5, "topology": "random", "seed": 123},
+        base_dir=exp_ckpts,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NEUROLS_CKPT_DIR", raising=False)
+    monkeypatch.setenv("NEUROLS_MODEL", "multiagent_study/peer_M3")
+
+    dash_path = (
+        __import__("pathlib").Path(__file__).resolve().parents[1]
+        / "src"
+        / "neurols"
+        / "vis"
+        / "dashboard.py"
+    )
+    at = AppTest.from_file(str(dash_path)).run(timeout=20)
+    assert not at.exception
+    assert at.session_state["sidebar_n_agents"] == 3
+    assert at.session_state["sidebar_nk_n"] == 24
+    assert at.session_state["sidebar_nk_k"] == 5
+    assert at.session_state["sidebar_nk_topology"] == "random"
+    assert at.session_state["sidebar_nk_seed"] == 123

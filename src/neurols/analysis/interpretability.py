@@ -20,7 +20,7 @@ from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig, GroupContext, GroupMetrics
 from neurols.core.problem import BatchedProblem
 from neurols.problems.nk_landscape import NKLandscape
-from neurols.strategies.neural.features import FEATURE_REGISTRY
+from neurols.strategies.neural.features import FEATURE_REGISTRY, is_constant_over_actions
 from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.strategies.neural.policy import InvariantNNet, LinearScorer
 from neurols.training.registry import (
@@ -282,6 +282,7 @@ class SingleActionEvaluation:
     feature_sensitivities: dict[str, float]
     raw_features: dict[str, float]
     confidence_probability: float | None = None
+    signed_gradients: dict[str, float] | None = None
 
 
 @dataclass
@@ -302,6 +303,31 @@ class SensitivityCurveResult:
 
 
 @dataclass
+class CurveSeries:
+    """Single parameterized curve within a multi-curve sensitivity sweep."""
+
+    label: str
+    overrides: dict[str, float]
+    scores: list[float]
+    zero_crossings: list[float]
+    min_score: float
+    max_score: float
+
+
+@dataclass
+class MultiCurveResult:
+    """Collection of 1D sensitivity curves evaluated across parameter overrides."""
+
+    feature_name: str
+    x_values: list[float]
+    curves: list[CurveSeries]
+    current_x: float
+    current_score: float
+    local_gradient: float
+    frozen_features: dict[str, float]
+
+
+@dataclass
 class SensitivitySurfaceResult:
     """2D sensitivity surface showing score f(x1, x2) as a function of two features."""
 
@@ -312,6 +338,47 @@ class SensitivitySurfaceResult:
     scores_grid: list[list[float]]
     current_point: tuple[float, float, float]
     frozen_features: dict[str, float]
+
+
+@dataclass
+class SurfaceSlice:
+    """Single 2D/3D surface slice for a given parameter override."""
+
+    label: str
+    overrides: dict[str, float]
+    scores_grid: list[list[float]]
+    min_score: float
+    max_score: float
+
+
+@dataclass
+class MultiSurfaceResult:
+    """Collection of 2D/3D sensitivity surfaces over (feat1, feat2) with optional 3rd-parameter slices."""
+
+    feat1: str
+    feat2: str
+    grid_x: list[float]
+    grid_y: list[float]
+    slices: list[SurfaceSlice]
+    current_point: tuple[float, float, float]
+    frozen_features: dict[str, float]
+
+
+def _detect_zero_crossings(xs: list[float], scores: list[float]) -> list[float]:
+    """Locate linear-interpolated zero crossings S(x) = 0 along a 1D curve."""
+    zero_crossings: list[float] = []
+    for i in range(len(scores) - 1):
+        s1, s2 = scores[i], scores[i + 1]
+        if (s1 < 0.0 and s2 >= 0.0) or (s1 > 0.0 and s2 <= 0.0):
+            if abs(s2 - s1) > 1e-7:
+                root = xs[i] - s1 * (xs[i + 1] - xs[i]) / (s2 - s1)
+            else:
+                root = xs[i]
+            if not any(abs(root - z) < 1e-4 for z in zero_crossings):
+                zero_crossings.append(float(root))
+        elif abs(s1) < 1e-7 and not any(abs(xs[i] - z) < 1e-4 for z in zero_crossings):
+            zero_crossings.append(float(xs[i]))
+    return zero_crossings
 
 
 class ModelInspector:
@@ -403,7 +470,11 @@ class ModelInspector:
 
         if self.is_linear and isinstance(self.strategy.policy, LinearScorer):
             weights = self.strategy.policy.linear.weight.squeeze(0).detach().cpu().numpy().tolist()
-            bias = float(self.strategy.policy.linear.bias.item())
+            bias = (
+                float(self.strategy.policy.linear.bias.item())
+                if self.strategy.policy.linear.bias is not None
+                else 0.0
+            )
             linear_bias = bias
             linear_breakdown = {}
             score = bias
@@ -426,6 +497,9 @@ class ModelInspector:
         sensitivities = {
             name: float(abs(g)) for name, g in zip(self.feature_names, grads, strict=False)
         }
+        signed_grads = {
+            name: float(g) for name, g in zip(self.feature_names, grads, strict=False)
+        }
 
         # Sigmoid probability equivalence for standalone score visualization
         prob = float(torch.sigmoid(torch.tensor(score)).item())
@@ -438,7 +512,12 @@ class ModelInspector:
             feature_sensitivities=sensitivities,
             raw_features=dict(features_dict),
             confidence_probability=prob,
+            signed_gradients=signed_grads,
         )
+
+    def supports_agent_count(self, n_agents: int) -> bool:
+        """Check whether the loaded policy input dimension is compatible with `n_agents`."""
+        return self.strategy.feature_config.get_num_features(n_agents) == len(self.feature_names)
 
     def _score_batch(self, feature_vectors: list[list[float]]) -> list[float]:
         """Evaluate a batch of single-action feature vectors in one forward pass."""
@@ -503,18 +582,7 @@ class ModelInspector:
         local_grad = float((s_plus - s_minus) / (2.0 * eps))
 
         # Detect zero crossings
-        zero_crossings: list[float] = []
-        for i in range(len(scores) - 1):
-            s1, s2 = scores[i], scores[i + 1]
-            if (s1 < 0.0 and s2 >= 0.0) or (s1 > 0.0 and s2 <= 0.0):
-                if abs(s2 - s1) > 1e-7:
-                    root = xs[i] - s1 * (xs[i + 1] - xs[i]) / (s2 - s1)
-                else:
-                    root = xs[i]
-                if not any(abs(root - z) < 1e-4 for z in zero_crossings):
-                    zero_crossings.append(float(root))
-            elif abs(s1) < 1e-7 and not any(abs(xs[i] - z) < 1e-4 for z in zero_crossings):
-                zero_crossings.append(float(xs[i]))
+        zero_crossings = _detect_zero_crossings(xs, scores)
 
         diffs = np.diff(scores)
         is_monotonic = bool(np.all(diffs >= -1e-5) or np.all(diffs <= 1e-5))
@@ -532,6 +600,98 @@ class ModelInspector:
             min_score=float(min(scores)),
             max_score=float(max(scores)),
             is_monotonic=is_monotonic,
+            frozen_features=frozen,
+        )
+
+    def compute_sensitivity_curves(
+        self,
+        target_feature: str,
+        base_features: dict[str, float],
+        series_configs: list[tuple[str, dict[str, float]]],
+        min_val: float | None = None,
+        max_val: float | None = None,
+        num_points: int = 120,
+    ) -> MultiCurveResult:
+        """Compute multiple parameterized 1D sensitivity curves in a single batched pass.
+
+        Args:
+            target_feature: Feature swept along the X axis.
+            base_features: Baseline values for all features.
+            series_configs: List of ``(label, overrides_dict)`` defining each curve.
+            min_val: Lower bound for X sweep.
+            max_val: Upper bound for X sweep.
+            num_points: Resolution per curve.
+
+        Returns:
+            MultiCurveResult with all curves, zero crossings, and baseline operating point.
+        """
+        info = self.get_feature_info(target_feature)
+        x_min = min_val if min_val is not None else info.min_val
+        x_max = max_val if max_val is not None else info.max_val
+        if x_min >= x_max:
+            x_max = x_min + 1.0
+
+        xs = np.linspace(x_min, x_max, num_points).tolist()
+        current_x = float(base_features.get(target_feature, info.default_val))
+        eps = 1e-4
+
+        name_to_idx = {name: i for i, name in enumerate(self.feature_names)}
+        target_idx = name_to_idx.get(target_feature)
+        base_vec = [float(base_features.get(name, 0.0)) for name in self.feature_names]
+
+        effective_series = series_configs if series_configs else [("Référence", {})]
+        batch_vecs: list[list[float]] = []
+
+        for _, overrides in effective_series:
+            series_base = list(base_vec)
+            for k, v in overrides.items():
+                idx = name_to_idx.get(k)
+                if idx is not None:
+                    series_base[idx] = float(v)
+            for x in xs:
+                vec = list(series_base)
+                if target_idx is not None:
+                    vec[target_idx] = float(x)
+                batch_vecs.append(vec)
+
+        # Append current point & finite-difference stencil for local gradient
+        for x in (current_x, current_x + eps, current_x - eps):
+            vec = list(base_vec)
+            if target_idx is not None:
+                vec[target_idx] = float(x)
+            batch_vecs.append(vec)
+
+        all_scores = self._score_batch(batch_vecs)
+        curves: list[CurveSeries] = []
+        offset = 0
+        for label, overrides in effective_series:
+            c_scores = all_scores[offset : offset + num_points]
+            offset += num_points
+            curves.append(
+                CurveSeries(
+                    label=label,
+                    overrides=dict(overrides),
+                    scores=c_scores,
+                    zero_crossings=_detect_zero_crossings(xs, c_scores),
+                    min_score=float(min(c_scores)),
+                    max_score=float(max(c_scores)),
+                )
+            )
+
+        current_score = all_scores[offset]
+        local_grad = float((all_scores[offset + 1] - all_scores[offset + 2]) / (2.0 * eps))
+        varied_keys = {target_feature}
+        for _, ov in effective_series:
+            varied_keys.update(ov.keys())
+        frozen = {k: v for k, v in base_features.items() if k not in varied_keys}
+
+        return MultiCurveResult(
+            feature_name=target_feature,
+            x_values=[float(x) for x in xs],
+            curves=curves,
+            current_x=current_x,
+            current_score=current_score,
+            local_gradient=local_grad,
             frozen_features=frozen,
         )
 
@@ -595,6 +755,244 @@ class ModelInspector:
             current_point=(curr_x, curr_y, curr_z),
             frozen_features=frozen,
         )
+
+    def compute_sensitivity_surfaces(
+        self,
+        feat1: str,
+        feat2: str,
+        base_features: dict[str, float],
+        slice_configs: list[tuple[str, dict[str, float]]] | None = None,
+        range1: tuple[float, float] | None = None,
+        range2: tuple[float, float] | None = None,
+        grid_size_x: int = 30,
+        grid_size_y: int = 30,
+        explicit_y: list[float] | None = None,
+    ) -> MultiSurfaceResult:
+        """Compute one or more 2D/3D sensitivity surfaces S(feat1, feat2) in a single batched pass."""
+        info1 = self.get_feature_info(feat1)
+        info2 = self.get_feature_info(feat2)
+
+        x1_min, x1_max = range1 if range1 else (info1.min_val, info1.max_val)
+        if x1_min >= x1_max:
+            x1_max = x1_min + 1.0
+        grid_x = np.linspace(x1_min, x1_max, grid_size_x).tolist()
+
+        if explicit_y is not None and len(explicit_y) > 0:
+            grid_y = [float(v) for v in explicit_y]
+        else:
+            x2_min, x2_max = range2 if range2 else (info2.min_val, info2.max_val)
+            if x2_min >= x2_max:
+                x2_max = x2_min + 1.0
+            grid_y = np.linspace(x2_min, x2_max, grid_size_y).tolist()
+
+        ny, nx = len(grid_y), len(grid_x)
+        name_to_idx = {name: i for i, name in enumerate(self.feature_names)}
+        idx1 = name_to_idx.get(feat1)
+        idx2 = name_to_idx.get(feat2)
+        base_vec = [float(base_features.get(name, 0.0)) for name in self.feature_names]
+
+        curr_x = float(base_features.get(feat1, info1.default_val))
+        curr_y = float(base_features.get(feat2, info2.default_val))
+
+        effective_slices = slice_configs if slice_configs else [("Référence", {})]
+        batch_vecs: list[list[float]] = []
+
+        for _, overrides in effective_slices:
+            slice_base = list(base_vec)
+            for k, v in overrides.items():
+                idx = name_to_idx.get(k)
+                if idx is not None:
+                    slice_base[idx] = float(v)
+            for y in grid_y:
+                for x in grid_x:
+                    vec = list(slice_base)
+                    if idx1 is not None:
+                        vec[idx1] = float(x)
+                    if idx2 is not None:
+                        vec[idx2] = float(y)
+                    batch_vecs.append(vec)
+
+        curr_vec = list(base_vec)
+        if idx1 is not None:
+            curr_vec[idx1] = curr_x
+        if idx2 is not None:
+            curr_vec[idx2] = curr_y
+        batch_vecs.append(curr_vec)
+
+        all_scores = self._score_batch(batch_vecs)
+        slices: list[SurfaceSlice] = []
+        offset = 0
+        stride = ny * nx
+        for label, overrides in effective_slices:
+            flat = all_scores[offset : offset + stride]
+            offset += stride
+            grid = [flat[row_i * nx : (row_i + 1) * nx] for row_i in range(ny)]
+            slices.append(
+                SurfaceSlice(
+                    label=label,
+                    overrides=dict(overrides),
+                    scores_grid=grid,
+                    min_score=float(min(flat)),
+                    max_score=float(max(flat)),
+                )
+            )
+
+        curr_z = all_scores[-1]
+        varied_keys = {feat1, feat2}
+        for _, ov in effective_slices:
+            varied_keys.update(ov.keys())
+        frozen = {k: v for k, v in base_features.items() if k not in varied_keys}
+
+        return MultiSurfaceResult(
+            feat1=feat1,
+            feat2=feat2,
+            grid_x=[float(x) for x in grid_x],
+            grid_y=[float(y) for y in grid_y],
+            slices=slices,
+            current_point=(curr_x, curr_y, curr_z),
+            frozen_features=frozen,
+        )
+
+    def evaluate_neighborhood(
+        self,
+        candidate_features: list[dict[str, float]],
+    ) -> dict[str, Any]:
+        """Evaluate a full neighborhood of N candidate moves jointly.
+
+        Unlike single-action evaluation, this preserves exact neighborhood context
+        for InvariantNNet and computes true shift-invariant softmax probabilities
+        and top-2 decision margin.
+        """
+        if not candidate_features:
+            return {"chosen_index": -1, "logits": [], "probabilities": [], "decision_margin": 0.0}
+
+        first_param = next(self.strategy.policy.parameters(), None)
+        policy_device = first_param.device if first_param is not None else torch.device("cpu")
+        mat = [
+            [float(c.get(name, 0.0)) for name in self.feature_names]
+            for c in candidate_features
+        ]
+        feat_tensor = torch.tensor([mat], dtype=torch.float32, device=policy_device)  # (1, N, F)
+        with torch.no_grad():
+            logits = self.strategy.policy(feat_tensor)[0]  # (N,)
+            probs = F.softmax(logits, dim=-1)
+            chosen_idx = int(torch.argmax(logits).item())
+            if logits.numel() >= 2:
+                top2 = torch.topk(logits, k=2).values
+                margin = float((top2[0] - top2[1]).item())
+            else:
+                margin = 0.0
+
+        return {
+            "chosen_index": chosen_idx,
+            "logits": [float(v) for v in logits.detach().cpu().tolist()],
+            "probabilities": [float(v) for v in probs.detach().cpu().tolist()],
+            "decision_margin": margin,
+        }
+
+    def compute_permutation_importance(
+        self,
+        problem: BatchedProblem,
+        n_restarts: int = 8,
+        max_steps: int = 25,
+        seed: int = 42,
+    ) -> dict[str, dict[str, float]]:
+        """Measure behavioral feature importance by permuting each channel along real rollouts.
+
+        For each feature channel f, shuffles its values across candidate actions on states
+        visited during real rollouts and measures:
+        - ``action_flip_rate``: fraction of decisions that change when channel f is shuffled.
+        - ``prob_drop``: average drop in softmax probability of the originally chosen action.
+        """
+        from neurols.core.runner import BatchedRunner
+
+        m = max(self.n_agents, 1)
+        group_cfg = GroupConfig(n_agents=m, share_info=m > 1)
+        runner = BatchedRunner(
+            problem=problem,
+            strategy=self.strategy,
+            max_steps=max_steps,
+            group_config=group_cfg,
+            record_history=True,
+            record_states=True,
+        )
+        traj = runner.run(n_restarts=n_restarts, seed=seed)
+
+        # Collect real extracted feature tensors across sampled trajectory steps
+        sampled_steps = traj.step_history[:: max(1, len(traj.step_history) // 10)]
+        if not sampled_steps:
+            return {name: {"action_flip_rate": 0.0, "prob_drop": 0.0} for name in self.feature_names}
+
+        group_ctx = (
+            GroupContext(group_cfg, n_instances=1, n_restarts=n_restarts, device=problem.device)
+            if m > 1
+            else None
+        )
+        feat_batches: list[torch.Tensor] = []
+        for rec in sampled_steps:
+            if rec.states is None:
+                continue
+            s = rec.states.to(problem.device)
+            deltas = problem.get_neighborhood_deltas(s)
+            curr_f = problem.evaluate(s)
+            best_f = rec.best_fitness.to(problem.device)
+            gm = (
+                group_ctx.update(s, curr_f, best_f, s)
+                if group_ctx is not None
+                else None
+            )
+            feats = self.strategy.extractor.extract(
+                states=s,
+                deltas=deltas,
+                current_fitness=curr_f,
+                best_fitness=best_f,
+                group_ctx=group_ctx,
+                group_metrics=gm,
+                step=rec.step,
+                max_steps=max_steps,
+                stagnation_counter=torch.zeros(s.shape[0], dtype=torch.int64, device=problem.device),
+            )
+            feat_batches.append(feats)
+
+        if not feat_batches:
+            return {name: {"action_flip_rate": 0.0, "prob_drop": 0.0} for name in self.feature_names}
+
+        all_feats = torch.cat(feat_batches, dim=0)  # (S, N, F)
+        self.strategy.to(all_feats.device)
+        with torch.no_grad():
+            base_logits = self.strategy.policy(all_feats)  # (S, N)
+            base_probs = F.softmax(base_logits, dim=-1)
+            base_chosen = torch.argmax(base_logits, dim=-1)  # (S,)
+            base_chosen_prob = base_probs.gather(1, base_chosen.unsqueeze(1)).squeeze(1)
+
+        gen = torch.Generator(device=all_feats.device).manual_seed(seed)
+        S, N, _ = all_feats.shape
+        importance: dict[str, dict[str, float]] = {}
+        for f_idx, name in enumerate(self.feature_names):
+            perm_feats = all_feats.clone()
+            # Permute channel f across candidate actions per state (and across states if constant)
+            if is_constant_over_actions(name):
+                state_perm = torch.randperm(S, generator=gen, device=all_feats.device)
+                perm_feats[:, :, f_idx] = all_feats[state_perm, :, f_idx]
+            else:
+                keys = torch.rand((S, N), generator=gen, device=all_feats.device)
+                action_perm = torch.argsort(keys, dim=-1)
+                perm_feats[:, :, f_idx] = all_feats[:, :, f_idx].gather(1, action_perm)
+
+            with torch.no_grad():
+                p_logits = self.strategy.policy(perm_feats)
+                p_probs = F.softmax(p_logits, dim=-1)
+                p_chosen = torch.argmax(p_logits, dim=-1)
+                p_chosen_prob = p_probs.gather(1, base_chosen.unsqueeze(1)).squeeze(1)
+
+            flip_rate = float((p_chosen != base_chosen).float().mean().item())
+            prob_drop = float((base_chosen_prob - p_chosen_prob).mean().item())
+            importance[name] = {
+                "action_flip_rate": flip_rate,
+                "prob_drop": prob_drop,
+            }
+
+        return importance
 
 
 # ============================================================================
@@ -686,16 +1084,12 @@ class RealNKSession:
         ]
 
     def evaluate_current_state(self) -> dict[str, Any]:
-        """Compute full neighborhood deltas, features, logits, and choices on current states."""
+        """Compute full neighborhood deltas, features, logits, and choices on current states.
+
+        Strictly read-only: does not mutate best_fitness or stagnation_counter.
+        """
         curr_fit = self.problem.evaluate(self.states)  # (M,)
         deltas = self.problem.get_neighborhood_deltas(self.states)  # (M, N)
-
-        # Update best fitness
-        improved = curr_fit > self.best_fitness
-        self.best_fitness[improved] = curr_fit[improved]
-        self.best_states[improved] = self.states[improved]
-        self.stagnation_counter[improved] = 0
-        self.stagnation_counter[~improved] += 1
 
         # Multi-agent group metrics
         group_metrics: GroupMetrics | None = None
@@ -716,7 +1110,7 @@ class RealNKSession:
             group_ctx=self.group_context,
             group_metrics=group_metrics,
             step=self.step_count,
-            max_steps=500,
+            max_steps=self.strategy.max_steps or 500,
             stagnation_counter=self.stagnation_counter,
         )  # (M, N, F)
 
@@ -807,6 +1201,8 @@ class RealNKSession:
         improved = curr_fit > self.best_fitness
         self.best_fitness[improved] = curr_fit[improved]
         self.best_states[improved] = self.states[improved]
+        self.stagnation_counter[improved] = 0
+        self.stagnation_counter[~improved] += 1
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -841,6 +1237,8 @@ class RealNKSession:
         improved = curr_fit > self.best_fitness
         self.best_fitness[improved] = curr_fit[improved]
         self.best_states[improved] = self.states[improved]
+        self.stagnation_counter[improved] = 0
+        self.stagnation_counter[~improved] += 1
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -874,6 +1272,8 @@ class RealNKSession:
         improved = curr_fit > self.best_fitness
         self.best_fitness[improved] = curr_fit[improved]
         self.best_states[improved] = self.states[improved]
+        self.stagnation_counter[improved] = 0
+        self.stagnation_counter[~improved] += 1
         self.trajectory_history.append(
             {
                 "step": self.step_count,
@@ -965,7 +1365,14 @@ def compute_feature_sensitivities(
     states: torch.Tensor,
     problem: BatchedProblem,
 ) -> dict[str, float]:
-    """Compute average gradient-based saliency / sensitivity of each input feature."""
+    """Compute shift-invariant, decision-relevant gradient sensitivity for each feature channel.
+
+    - For ``LinearScorer``: returns absolute effective weights (zeroing action-constant
+      agent/context features that cancel out in argmax/softmax).
+    - For non-linear policies (``MLPPolicy``, ``InvariantNNet``): constructs real multi-agent
+      ``GroupContext``/``GroupMetrics`` when ``n_agents > 1`` and computes
+      ``E[|d log pi(a* | x) / d x_f|]`` where ``pi = softmax(logits)`` and ``a* = argmax(logits)``.
+    """
     states = states.to(problem.device)
     deltas = problem.get_neighborhood_deltas(states)
     curr_fit = problem.evaluate(states)
@@ -973,26 +1380,47 @@ def compute_feature_sensitivities(
 
     if isinstance(strategy.policy, LinearScorer):
         w_dict = strategy.policy.get_feature_weights(feat_names)
-        return {k: abs(v) for k, v in w_dict.items()}
+        return {
+            k: (0.0 if is_constant_over_actions(k) else abs(v)) for k, v in w_dict.items()
+        }
 
     strategy.to(deltas.device)
+    B = states.shape[0]
+    m = strategy.n_agents
+    group_ctx: GroupContext | None = None
+    group_metrics: GroupMetrics | None = None
+    if m > 1 and B >= m and B % m == 0:
+        group_ctx = GroupContext(
+            GroupConfig(n_agents=m, share_info=True),
+            n_instances=1,
+            n_restarts=B // m,
+            device=states.device,
+        )
+        group_metrics = group_ctx.update(
+            states=states,
+            current_fitness=curr_fit,
+            best_fitness=curr_fit,
+            best_states=states,
+        )
 
     features = strategy.extractor.extract(
         states=states,
         deltas=deltas,
         current_fitness=curr_fit,
         best_fitness=curr_fit,
-        group_ctx=None,
-        group_metrics=None,
+        group_ctx=group_ctx,
+        group_metrics=group_metrics,
         step=0,
-        max_steps=100,
-        stagnation_counter=torch.zeros(states.shape[0], dtype=torch.int64, device=states.device),
+        max_steps=strategy.max_steps or 100,
+        stagnation_counter=torch.zeros(B, dtype=torch.int64, device=states.device),
     )
 
     features.requires_grad_(True)
-    logits = strategy.policy(features)
-    loss = logits.sum()
-    loss.backward()
+    logits = strategy.policy(features)  # (B, N)
+    log_probs = F.log_softmax(logits, dim=-1)
+    chosen = torch.argmax(logits.detach(), dim=-1)  # (B,)
+    chosen_log_prob = log_probs.gather(1, chosen.unsqueeze(1)).sum()
+    chosen_log_prob.backward()
 
     grads = features.grad.abs().mean(dim=(0, 1)).detach().cpu().numpy()
     return {name: float(g) for name, g in zip(feat_names, grads, strict=False)}

@@ -328,7 +328,7 @@ class MultiNKLandscape(BatchedProblem):
         n_instances: int,
         n: int,
         k: int,
-        interaction_type: NeighborhoodType | str = NeighborhoodType.ADJACENT,
+        interaction_type: NeighborhoodType | str = NeighborhoodType.RANDOM,
         base_seed: SeedType = 42,
         device: DeviceType | None = None,
         _landscapes: list[NKLandscape] | None = None,
@@ -395,6 +395,10 @@ class MultiNKLandscape(BatchedProblem):
         orig_shape = states.shape[:-1]
         flat = states.reshape(-1, self.n)
         B = flat.shape[0]
+        if B % self.n_instances != 0:
+            raise ValueError(
+                f"Batch size B={B} must be divisible by n_instances={self.n_instances}"
+            )
         per_inst = B // self.n_instances
         states_reshaped = flat.view(self.n_instances, per_inst, self.n)
 
@@ -407,6 +411,10 @@ class MultiNKLandscape(BatchedProblem):
         orig_shape = states.shape[:-1]
         flat = states.reshape(-1, self.n)
         B = flat.shape[0]
+        if B % self.n_instances != 0:
+            raise ValueError(
+                f"Batch size B={B} must be divisible by n_instances={self.n_instances}"
+            )
         per_inst = B // self.n_instances
         states_reshaped = flat.view(self.n_instances, per_inst, self.n)
 

@@ -19,8 +19,9 @@ from neurols.core.group import GroupContext, GroupMetrics
 def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
     """Compute dual-pole normalized ranks for delta fitness across candidate actions.
 
-    Negative deltas are normalized to [-1, 0] and positive deltas to (0, 1].
-    Provides scale-invariance across different fitness ranges.
+    Strictly negative deltas are normalized to [-1, 0), neutral deltas (== 0) to 0.0,
+    and strictly positive deltas to (0, 1]. Provides scale-invariance across different
+    fitness ranges while preserving the exact zero boundary.
 
     Args:
         delta_fitness: Tensor of shape (B, N).
@@ -31,18 +32,20 @@ def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
     B, N = delta_fitness.shape
     device = delta_fitness.device
 
-    number_positive = (delta_fitness > 0).sum(dim=1, keepdim=True)
-    number_negative = N - number_positive
+    n_neg = (delta_fitness < 0).sum(dim=1, keepdim=True)
+    n_zero = (delta_fitness == 0).sum(dim=1, keepdim=True)
+    n_pos = N - n_neg - n_zero
 
-    test_range = torch.arange(1, N + 1, dtype=torch.float32, device=device)
-    rank = test_range.unsqueeze(0) - number_negative  # (B, N)
-    pos_denom = number_positive.clamp_min(1)
-    neg_denom = number_negative.clamp_min(1)
+    idx = torch.arange(N, dtype=torch.int64, device=device).unsqueeze(0)  # (1, N)
+    pos_denom = n_pos.clamp_min(1).float()
+    neg_denom = n_neg.clamp_min(1).float()
 
+    neg_ranks = (idx - n_neg).float() / neg_denom
+    pos_ranks = (idx - n_neg - n_zero + 1).float() / pos_denom
     normalized_rank = torch.where(
-        rank <= 0,
-        (rank - 1) / neg_denom,
-        rank / pos_denom,
+        idx < n_neg,
+        neg_ranks,
+        torch.where(idx < n_neg + n_zero, torch.zeros_like(neg_ranks), pos_ranks),
     )
 
     sorted_vals, sorted_action = delta_fitness.sort(dim=-1, descending=False)
@@ -54,10 +57,10 @@ def compute_normalized_ranks(delta_fitness: torch.Tensor) -> torch.Tensor:
         false_col = torch.zeros((B, 1), dtype=torch.bool, device=device)
         eq_prev = torch.cat([false_col, same_adj], dim=1)
         eq_next = torch.cat([same_adj, false_col], dim=1)
-        idx = torch.arange(N, device=device, dtype=torch.int64).unsqueeze(0).expand(B, N)
-        left = torch.where(~eq_prev, idx, 0).cummax(dim=1).values
+        idx_exp = idx.expand(B, N)
+        left = torch.where(~eq_prev, idx_exp, 0).cummax(dim=1).values
         right = (N - 1) - (
-            torch.where(~eq_next, (N - 1) - idx, 0)
+            torch.where(~eq_next, (N - 1) - idx_exp, 0)
             .flip(dims=(1,))
             .cummax(dim=1)
             .values.flip(dims=(1,))
@@ -344,12 +347,26 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "delta",
         "ranked_delta",
         "peer_deltas",
-        "best_locus",
         "dist_others_barycentre",
         "normalized_rank",
     ],
     "all": list(FEATURE_REGISTRY.keys()),
 }
+
+
+def is_constant_over_actions(channel_name: str) -> bool:
+    """Return True if a feature channel is constant across all N candidate moves.
+
+    Agent-level and context-level features do not vary across candidate bit flips j,
+    so in a purely linear policy (z_j = w^T x_j) they cancel out in argmax / softmax.
+    """
+    base_name = channel_name
+    for prefix in ("peer_deltas", "peer_distances", "peer_scores", "peer_delta_scores"):
+        if channel_name.startswith(f"{prefix}_"):
+            base_name = prefix
+            break
+    desc = FEATURE_REGISTRY.get(base_name)
+    return desc is not None and desc.category in ("agent", "context")
 
 
 def resolve_feature_names(spec: str | list[str] | None) -> list[str]:

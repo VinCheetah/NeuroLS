@@ -175,7 +175,7 @@ def save_multiagent_plots(
     n_agents: int,
     title_prefix: str,
     selected: set[str] | None = None,
-    reduction: str = "pca",
+    reduction: str = "mds",
 ) -> list[str]:
     """Save instructive multi-agent trajectory diagnostics plots (skipped when M <= 1)."""
     if n_agents <= 1:
@@ -247,7 +247,7 @@ def save_exploration_plots(
     output_dir: Path,
     title_prefix: str,
     n_agents: int = 1,
-    reduction: str = "pca",
+    reduction: str = "mds",
     plots_spec: str | None = None,
 ) -> list[str]:
     """Generate and save selected exploration plots for a traced trajectory."""

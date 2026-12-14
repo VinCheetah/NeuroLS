@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from neurols.analysis.metrics import summarize_trajectory
+from neurols.analysis.metrics import compute_paired_rankings, summarize_trajectory
 from neurols.core.device import resolve_device
 from neurols.core.group import GroupConfig
 from neurols.core.problem import BatchedProblem
@@ -30,6 +30,7 @@ class ComparisonResult:
     trajectories: dict[str, Trajectory]
     summary_table: list[dict[str, Any]]
     timestamp: str
+    paired_rankings: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,11 +38,14 @@ class ComparisonResult:
             "problem_info": self.problem_info,
             "timestamp": self.timestamp,
             "summary_table": self.summary_table,
+            "paired_rankings": self.paired_rankings,
             "trajectories": {
                 name: {
                     "mean_fitness_history": traj.mean_fitness_history,
                     "best_fitness_history": traj.best_fitness_history,
+                    "mean_best_fitness_history": traj.mean_best_fitness_history,
                     "diversity_history": traj.diversity_history,
+                    "group_best_fitness": traj.group_best_fitness.detach().cpu().tolist(),
                     "summary": summarize_trajectory(traj),
                 }
                 for name, traj in self.trajectories.items()
@@ -89,8 +93,10 @@ class ExperimentLogger:
 
         stopping = stopping_criteria or StoppingCriteria(max_steps=max_steps)
 
-        # Fix starting states across all strategies for fair evaluation
-        B = n_restarts * (group_config.n_agents if group_config else 1)
+        # Fix starting states across all strategies for fair paired evaluation
+        n_instances = int(getattr(problem, "n_instances", 1))
+        n_agents = group_config.n_agents if group_config else 1
+        B = n_instances * n_restarts * n_agents
 
         gen = torch.Generator(device=problem.device).manual_seed(seed)
         fixed_initial_states = problem.sample_initial_states((B,), generator=gen)
@@ -107,6 +113,7 @@ class ExperimentLogger:
                 record_history=True,
             )
             traj = runner.run(
+                n_instances=n_instances,
                 n_restarts=n_restarts,
                 initial_states=fixed_initial_states.clone(),
                 seed=seed,
@@ -119,13 +126,34 @@ class ExperimentLogger:
             if progress_callback:
                 progress_callback(strat.name, i, len(strategies), summary)
 
+        # Compute paired per-start ranking & Wilcoxon significance statistics
+        paired_rankings = compute_paired_rankings(trajectories)
+        per_strat_rank = paired_rankings.get("per_strategy", {})
+        for row in summary_rows:
+            r_info = per_strat_rank.get(row["strategy"])
+            if r_info:
+                row["mean_rank"] = r_info["mean_rank"]
+                row["median_rank"] = r_info["median_rank"]
+                row["first_place_rate"] = r_info["first_place_rate"]
+                row["strict_first_place_rate"] = r_info["strict_first_place_rate"]
+                row["always_first"] = r_info["always_first"]
+                row["last_place_rate"] = r_info["last_place_rate"]
+                row["p_value_vs_best"] = r_info["p_value_vs_best"]
+
         # Sort summary rows by mean best fitness descending
         summary_rows.sort(key=lambda r: r["mean_best_fitness"], reverse=True)
 
         return ComparisonResult(
             experiment_name=experiment_name,
-            problem_info={"dimension": problem.dimension, "type": type(problem).__name__},
+            problem_info={
+                "dimension": problem.dimension,
+                "type": type(problem).__name__,
+                "n_instances": n_instances,
+                "n_restarts": n_restarts,
+                "n_agents": n_agents,
+            },
             trajectories=trajectories,
             summary_table=summary_rows,
             timestamp=datetime.now().isoformat(),
+            paired_rankings=paired_rankings,
         )

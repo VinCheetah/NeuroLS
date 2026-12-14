@@ -45,7 +45,7 @@ class TabuSearch(BaseStrategy):
             HyperparameterSpec(
                 name="tenure",
                 param_type="int",
-                default=5,
+                default=8,
                 low=1,
                 high=50,
                 description="Number of iterations for which a flipped variable remains tabu.",
@@ -84,8 +84,8 @@ class TabuSearch(BaseStrategy):
         if self._tabu_expiration is None or self._tabu_expiration.shape != (B, N):
             self._tabu_expiration = torch.full((B, N), -1, dtype=torch.int64, device=device)
 
-        # Tabu mask: True if move j is currently tabu
-        is_tabu = self._tabu_expiration > step  # (B, N)
+        # Tabu mask: True if move j is currently tabu (inclusive of expiration_step = flip_step + tenure)
+        is_tabu = self._tabu_expiration >= step  # (B, N)
 
         # Aspiration criterion: allows tabu moves that achieve a new best-so-far fitness
         if self.aspiration:

@@ -45,10 +45,12 @@ class Trajectory:
     steps_taken: torch.Tensor
     termination_reason: str = "max_steps"
     total_evaluations: int = 0
+    evaluations_per_group: int = 0
     elapsed_seconds: float = 0.0
     step_history: list[StepRecord] = field(default_factory=list[StepRecord])
     mean_fitness_history: list[float] = field(default_factory=list[float])
     best_fitness_history: list[float] = field(default_factory=list[float])
+    mean_best_fitness_history: list[float] = field(default_factory=list[float])
     diversity_history: list[float] = field(default_factory=list[float])
     metadata: dict[str, Any] = field(default_factory=dict[str, Any])
 
@@ -152,5 +154,6 @@ class Trajectory:
             "mean_steps": float(np.mean(steps_arr)),
             "termination_reason": self.termination_reason,
             "total_evaluations": self.total_evaluations,
+            "evaluations_per_group": self.evaluations_per_group or self.total_evaluations,
             "elapsed_seconds": self.elapsed_seconds,
         }

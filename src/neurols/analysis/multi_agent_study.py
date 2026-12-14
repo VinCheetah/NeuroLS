@@ -17,6 +17,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from neurols.analysis.metrics import bootstrap_ci, compute_paired_rankings
 from neurols.analysis.plotting import (
     plot_fitness_vs_agents,
     plot_multi_training_convergence,
@@ -375,6 +376,14 @@ class MultiAgentRunRecord:
     mean_evaluations: int
     mean_elapsed_seconds: float
     termination_reasons: dict[str, int] = field(default_factory=dict)
+    evaluations_per_group: int = 0
+    ci95_low: float = 0.0
+    ci95_high: float = 0.0
+    mean_rank: float | None = None
+    first_place_rate: float | None = None
+    strict_first_place_rate: float | None = None
+    always_first: bool = False
+    p_value_vs_best: float | None = None
 
 
 @dataclass
@@ -389,6 +398,7 @@ class MultiAgentStudyResult:
     records: list[MultiAgentRunRecord]
     trajectories: dict[str, Trajectory] = field(default_factory=dict)
     training_histories: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    paired_rankings_by_agents: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -398,6 +408,7 @@ class MultiAgentStudyResult:
             "sharing_modes": self.sharing_modes,
             "stopping_criteria": self.stopping_criteria,
             "records": [asdict(r) for r in self.records],
+            "paired_rankings_by_agents": self.paired_rankings_by_agents,
             "training_histories": self.training_histories,
         }
 
@@ -596,17 +607,19 @@ class MultiAgentStudy:
                 record_history=True,
             )
 
+            test_n_instances = int(getattr(self.test_problem, "n_instances", 1))
             g_test = torch.Generator(device=self.test_problem.device)
             if self.seed is not None:
                 g_test.manual_seed(self.seed + m * 1000)
             init_s = self.test_problem.sample_initial_states(
-                (self.test_restarts * m,), generator=g_test
+                (test_n_instances * self.test_restarts * m,), generator=g_test
             )
 
             traj = runner.run(
+                n_instances=test_n_instances,
                 n_restarts=self.test_restarts,
                 initial_states=init_s,
-                seed=self.seed + cond_idx,
+                seed=self.seed + m * 1000,
             )
             traj_key = (
                 f"{spec.name}_M{m}_{'sharing' if share else 'noshare'}"
@@ -615,11 +628,11 @@ class MultiAgentStudy:
             )
             trajectories[traj_key] = traj
 
-            best_fits = traj.best_fitness.view(self.test_restarts, m)
-            team_best_per_group = best_fits.max(dim=1).values.detach().cpu().numpy()
+            team_best_per_group = traj.group_best_fitness.detach().cpu().numpy()
 
             mean_team_best = float(np.mean(team_best_per_group))
             std_team_best = float(np.std(team_best_per_group))
+            ci_low, ci_high = bootstrap_ci(team_best_per_group)
             mean_agent_fit = float(traj.final_mean_fitness)
             mean_div = float(np.mean(traj.diversity_history)) if traj.diversity_history else 0.0
             mean_steps_val = float(traj.steps_taken.float().mean().item())
@@ -637,10 +650,37 @@ class MultiAgentStudy:
                     mean_diversity=mean_div,
                     mean_steps=mean_steps_val,
                     mean_evaluations=traj.total_evaluations,
+                    evaluations_per_group=traj.evaluations_per_group or traj.total_evaluations,
                     mean_elapsed_seconds=traj.elapsed_seconds,
                     termination_reasons={traj.termination_reason: 1},
+                    ci95_low=ci_low,
+                    ci95_high=ci_high,
                 )
             )
+
+        # Compute paired per-start rankings within each agent count M
+        paired_by_m: dict[str, dict[str, Any]] = {}
+        record_key_pairs: list[tuple[MultiAgentRunRecord, str]] = list(
+            zip(records, trajectories.keys(), strict=False)
+        )
+        for m_val in sorted({r.n_agents for r in records}):
+            sub_trajs = {
+                t_key: trajectories[t_key]
+                for rec, t_key in record_key_pairs
+                if rec.n_agents == m_val
+            }
+            if len(sub_trajs) >= 2:
+                pr = compute_paired_rankings(sub_trajs)
+                paired_by_m[f"M{m_val}"] = pr
+                per_s = pr.get("per_strategy", {})
+                for rec, t_key in record_key_pairs:
+                    if rec.n_agents == m_val and t_key in per_s:
+                        info = per_s[t_key]
+                        rec.mean_rank = info["mean_rank"]
+                        rec.first_place_rate = info["first_place_rate"]
+                        rec.strict_first_place_rate = info["strict_first_place_rate"]
+                        rec.always_first = info["always_first"]
+                        rec.p_value_vs_best = info["p_value_vs_best"]
 
         result = MultiAgentStudyResult(
             experiment_name="MultiAgent_Architecture_Comparison",
@@ -651,6 +691,7 @@ class MultiAgentStudy:
             records=records,
             trajectories=trajectories,
             training_histories=training_histories,
+            paired_rankings_by_agents=paired_by_m,
         )
 
         result.save(out_path / "study_results.json")

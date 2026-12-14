@@ -1,16 +1,18 @@
 # ruff: noqa: E402
-"""Interactive Streamlit Dashboard for Neural Local Search Model Explainability.
+"""Interactive Streamlit Dashboard for Neural Local Search Policy Analysis.
 
-Enables:
-- Dynamic discovery and fine-grained manual control of all model input features.
-- Single-action scoring, linear weight decomposition, and autograd gradient sensitivities.
-- 1D response curves S(x) and 2D interaction surfaces for per-action networks.
-- Real-world validation on actual NK Landscape coordinates with interactive stepping
-  (following the model's choice or manual bit flips), single or multi-agent.
+Provides:
+- Faithfully restored checkpoint metadata, problem configuration, and network specifications.
+- Flexible multi-curve 2D sensitivity plots parameterized by 1 or 2 features (e.g. peer_deltas).
+- Interactive 3D surfaces, 3D curves, and 2D contour slices with optional 3rd-parameter overlays.
+- Single-action feature control, linear contribution decomposition, and signed gradient attribution.
+- Interactive NK Landscape rollout (single or multi-agent) with feature transfer.
 """
 
 from __future__ import annotations
 
+import itertools
+import math
 import os
 import sys
 from pathlib import Path
@@ -21,10 +23,13 @@ ROOT_DIR = Path(__file__).resolve().parents[3]
 if str(ROOT_DIR / "src") not in sys.path:
     sys.path.insert(0, str(ROOT_DIR / "src"))
 
+import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 from neurols.analysis.interpretability import (
+    FeatureInspectionInfo,
     ModelInspector,
     RealNKSession,
     sample_feature_value,
@@ -34,12 +39,12 @@ from neurols.strategies.neural.neural_strategy import NeuralLocalSearchStrategy
 from neurols.training.registry import DEFAULT_CHECKPOINT_ROOT, ModelManifest, list_saved_models
 
 # ============================================================================
-# Streamlit Page Setup & Custom Styling
+# Page Configuration & Theme-Adaptive CSS
 # ============================================================================
 
 st.set_page_config(
-    page_title="NeuroLS • Model Reason & Interpretability",
-    page_icon="🧠",
+    page_title="NeuroLS • Analyse de Politique",
+    page_icon="◈",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -47,113 +52,208 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .main-title {
-        font-size: 2.2rem;
-        font-weight: 800;
-        background: linear-gradient(90deg, #1E88E5, #7E57C2);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0.2rem;
+    .block-container {
+        padding-top: 1.4rem;
+        padding-bottom: 2rem;
     }
-    .sub-title {
-        color: #64748B;
-        font-size: 1.05rem;
-        margin-bottom: 1.5rem;
+    .neurols-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-bottom: 0.6rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+        margin-bottom: 0.9rem;
     }
-    .metric-card {
-        background-color: #F8FAFC;
-        border: 1px solid #E2E8F0;
-        border-radius: 10px;
-        padding: 1rem;
+    .neurols-title {
+        font-size: 1.45rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin: 0;
+    }
+    .neurols-model-tag {
+        font-family: monospace;
+        font-size: 0.85rem;
+        opacity: 0.8;
+    }
+    .spec-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
         margin-bottom: 1rem;
     }
-    .stButton>button {
-        border-radius: 8px;
+    .spec-chip {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 6px;
+        padding: 0.22rem 0.6rem;
+        font-size: 0.8rem;
+        line-height: 1.35;
+    }
+    .spec-chip b {
         font-weight: 600;
     }
-    .score-badge-pos {
-        background-color: #DCFCE7;
-        color: #15803D;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-weight: 700;
-        display: inline-block;
+    .score-card {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 10px;
+        padding: 1rem 1.2rem;
+        margin-bottom: 0.9rem;
     }
-    .score-badge-neg {
-        background-color: #FEE2E2;
-        color: #B91C1C;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-weight: 700;
-        display: inline-block;
+    .score-label {
+        font-size: 0.76rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        opacity: 0.7;
+        font-weight: 600;
     }
-    .bit-badge-1 {
-        background-color: #3B82F6;
-        color: white;
-        padding: 4px 8px;
-        border-radius: 4px;
-        font-weight: 700;
+    .score-value {
+        font-size: 2.2rem;
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.15;
+        margin: 0.15rem 0 0.35rem 0;
+    }
+    .badge-pos {
+        background: rgba(16, 185, 129, 0.16);
+        color: #10B981;
+        border: 1px solid rgba(16, 185, 129, 0.35);
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+    }
+    .badge-neg {
+        background: rgba(239, 68, 68, 0.16);
+        color: #EF4444;
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+    }
+    .bit-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 3px;
+        margin: 0.4rem 0 0.9rem 0;
+    }
+    .bit-cell {
         font-family: monospace;
-        margin-right: 2px;
-        display: inline-block;
-    }
-    .bit-badge-0 {
-        background-color: #E2E8F0;
-        color: #475569;
-        padding: 4px 8px;
-        border-radius: 4px;
+        font-size: 0.82rem;
         font-weight: 700;
-        font-family: monospace;
-        margin-right: 2px;
-        display: inline-block;
+        padding: 3px 7px;
+        border-radius: 4px;
+        border: 1px solid transparent;
+    }
+    .bit-1 {
+        background: #2563EB;
+        color: #FFFFFF;
+    }
+    .bit-0 {
+        background: var(--secondary-background-color);
+        color: var(--text-color);
+        border-color: rgba(148, 163, 184, 0.3);
+    }
+    .bit-chosen {
+        outline: 2px solid #10B981;
+        outline-offset: 1px;
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+# Color palettes for curves & 3D surfaces
+CURVE_PALETTE = [
+    "#2563EB",
+    "#E11D48",
+    "#059669",
+    "#D97706",
+    "#7C3AED",
+    "#0891B2",
+    "#DB2777",
+    "#4F46E5",
+    "#65A30D",
+    "#EA580C",
+    "#0D9488",
+    "#9333EA",
+]
+
+SURFACE_SCALES = [
+    "RdBu",
+    "Viridis",
+    "Plasma",
+    "Cividis",
+    "Portland",
+    "Tealrose",
+]
+
+PLOT_BASE_LAYOUT: dict[str, Any] = dict(
+    paper_bgcolor="rgba(0,0,0,0)",
+    plot_bgcolor="rgba(0,0,0,0)",
+    font=dict(size=12),
+    hoverlabel=dict(font_size=12),
+)
+
 
 # ============================================================================
-# Session State Management
+# Helpers: Caching, Discovery & Feature Parsing
 # ============================================================================
 
 
-def init_session_state() -> None:
-    """Initialize state dictionaries for features, active models, and real NK session."""
-    if "features_dict" not in st.session_state:
-        st.session_state.features_dict = {}
-    if "current_model_key" not in st.session_state:
-        st.session_state.current_model_key = None
-    if "nk_session" not in st.session_state:
-        st.session_state.nk_session = None
-    if "selected_agent_idx" not in st.session_state:
-        st.session_state.selected_agent_idx = 0
-    if "sidebar_n_agents" not in st.session_state:
-        st.session_state.sidebar_n_agents = 1
-    if "sidebar_nk_n" not in st.session_state:
-        st.session_state.sidebar_nk_n = 12
-    if "sidebar_nk_k" not in st.session_state:
-        st.session_state.sidebar_nk_k = 2
+def _sigmoid(val: float) -> float:
+    if val >= 0:
+        z = math.exp(-val)
+        return 1.0 / (1.0 + z)
+    z = math.exp(val)
+    return z / (1.0 + z)
 
 
-init_session_state()
+def _transform_scores(scores: list[float], use_prob: bool) -> list[float]:
+    if not use_prob:
+        return scores
+    return [_sigmoid(s) for s in scores]
 
 
-# ============================================================================
-# Model Loading & Inspector Resolution
-# ============================================================================
+def _transform_grid(grid: list[list[float]], use_prob: bool) -> list[list[float]]:
+    if not use_prob:
+        return grid
+    return [[_sigmoid(v) for v in row] for row in grid]
 
 
-def discover_saved_models() -> list[ModelManifest]:
+def _format_num(v: float) -> str:
+    if abs(v - round(v)) < 1e-6:
+        return str(int(round(v)))
+    return f"{v:.3g}"
+
+
+def _experiment_context_prefix(manifest: ModelManifest) -> str:
+    """Extract parent experiment directory when checkpoint lives under experiments/<dir>/..."""
+    if manifest.file_path is None:
+        return ""
+    parts = manifest.file_path.resolve().parts
+    if "experiments" in parts:
+        idx = parts.index("experiments")
+        if idx + 1 < len(parts):
+            candidate = parts[idx + 1]
+            if candidate != manifest.experiment_name and candidate != "checkpoints":
+                return f"{candidate} · "
+    return ""
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def discover_saved_models(cwd: str, env_ckpt_dir: str = "") -> list[ModelManifest]:
     """Discover saved model checkpoints across CLI, registry, and experiment roots."""
+    cwd_path = Path(cwd)
     search_roots: list[Path] = []
-    env_ckpt_dir = os.environ.get("NEUROLS_CKPT_DIR")
     if env_ckpt_dir:
         search_roots.append(Path(env_ckpt_dir))
     search_roots.extend(
         [
-            Path(DEFAULT_CHECKPOINT_ROOT),
-            Path("experiments"),
+            cwd_path / DEFAULT_CHECKPOINT_ROOT,
+            cwd_path / "experiments",
             ROOT_DIR / "checkpoints",
             ROOT_DIR / "experiments",
         ]
@@ -175,11 +275,12 @@ def discover_saved_models() -> list[ModelManifest]:
     return manifests
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def load_inspector(
     model_path_or_name: str,
-    policy_type: str = "linear",
+    policy_type: str = "mlp",
     features: str = "@basic",
+    hidden_layers: tuple[int, ...] = (10, 5),
     n_agents: int = 1,
 ) -> ModelInspector:
     """Load or instantiate ModelInspector with caching."""
@@ -187,34 +288,220 @@ def load_inspector(
         strat = NeuralLocalSearchStrategy(
             policy_type=policy_type,  # type: ignore[arg-type]
             features=features,
+            hidden_layers=hidden_layers,
             n_agents=n_agents,
         )
         return ModelInspector(strat, n_agents=n_agents)
-    return ModelInspector.from_checkpoint(
-        model_path_or_name,
-        override_n_agents=n_agents if n_agents > 1 else None,
+    return ModelInspector.from_checkpoint(model_path_or_name)
+
+
+def _sync_manifest_nk_defaults(manifest: ModelManifest) -> None:
+    """Populate sidebar NK and agent state from a checkpoint manifest."""
+    prob = manifest.problem_config or {}
+    st.session_state["sidebar_n_agents"] = max(int(manifest.n_agents or 1), 1)
+    if manifest.n >= 4:
+        st.session_state["sidebar_nk_n"] = int(manifest.n)
+        st.session_state["sidebar_nk_k"] = min(max(int(manifest.k), 0), max(int(manifest.n) - 1, 0))
+    topo = str(prob.get("topology") or prob.get("interaction_type") or "adjacent").lower()
+    if topo in ("adjacent", "random"):
+        st.session_state["sidebar_nk_topology"] = topo
+    if "seed" in prob and prob["seed"] is not None:
+        st.session_state["sidebar_nk_seed"] = int(prob["seed"])
+
+
+def _sync_feature_widgets(model_key: str, values: dict[str, float]) -> None:
+    """Update features_dict and synchronized widget keys cleanly."""
+    st.session_state.features_dict = dict(values)
+    for k, v in values.items():
+        st.session_state[f"ctrl_{model_key}_{k}"] = float(v)
+        for prefix in ("c2d_fz_", "s3d_fz_"):
+            st.session_state.pop(f"{prefix}{k}", None)
+
+
+def _parse_custom_values(raw: str, fallback: list[float]) -> list[float]:
+    parsed: list[float] = []
+    for tok in raw.replace(";", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            parsed.append(float(tok))
+        except ValueError:
+            continue
+    return parsed if parsed else fallback
+
+
+def _render_param_values_selector(
+    info: FeatureInspectionInfo,
+    key_prefix: str,
+    default_n_levels: int = 5,
+) -> list[float]:
+    """Render an intuitive value selector adapted to binary, discrete, or continuous features."""
+    if info.is_binary:
+        chosen = st.pills(
+            f"Valeurs ({info.name})",
+            options=[0.0, 1.0],
+            default=[0.0, 1.0],
+            format_func=_format_num,
+            selection_mode="multi",
+            key=f"{key_prefix}_bin",
+        )
+        return sorted(chosen) if chosen else [0.0, 1.0]
+
+    if info.is_discrete:
+        chosen = st.pills(
+            f"Valeurs ({info.name})",
+            options=[-1.0, 0.0, 1.0],
+            default=[-1.0, 0.0, 1.0],
+            format_func=lambda v: f"{int(v):+d}" if v != 0 else "0",
+            selection_mode="multi",
+            key=f"{key_prefix}_disc",
+        )
+        return sorted(chosen) if chosen else [-1.0, 0.0, 1.0]
+
+    mode = st.radio(
+        f"Échantillonnage ({info.name})",
+        options=["Linéaire", "Manuel"],
+        horizontal=True,
+        key=f"{key_prefix}_mode",
+        label_visibility="collapsed",
     )
+    if mode == "Linéaire":
+        c_n, c_lo, c_hi = st.columns([1.2, 1.0, 1.0])
+        with c_n:
+            n_lvl = st.number_input(
+                "Niveaux",
+                min_value=2,
+                max_value=9,
+                value=default_n_levels,
+                step=1,
+                key=f"{key_prefix}_nlvl",
+            )
+        with c_lo:
+            v_lo = st.number_input(
+                "Min", value=float(info.min_val), step=float(info.step_val), key=f"{key_prefix}_lo"
+            )
+        with c_hi:
+            v_hi = st.number_input(
+                "Max", value=float(info.max_val), step=float(info.step_val), key=f"{key_prefix}_hi"
+            )
+        if v_lo >= v_hi:
+            v_hi = v_lo + 1.0
+        return [round(float(v), 4) for v in np.linspace(v_lo, v_hi, int(n_lvl)).tolist()]
+
+    default_vals = [
+        round(float(v), 3) for v in np.linspace(info.min_val, info.max_val, default_n_levels)
+    ]
+    raw = st.text_input(
+        f"Valeurs ({info.name})",
+        value=", ".join(_format_num(v) for v in default_vals),
+        key=f"{key_prefix}_manual",
+    )
+    return _parse_custom_values(raw, default_vals)
+
+
+def _render_frozen_features_popover(
+    inspector: ModelInspector,
+    excluded: set[str],
+    key_prefix: str,
+) -> None:
+    """Compact popover allowing live adjustment of fixed baseline features."""
+    frozen_infos = [info for info in inspector.feature_infos if info.name not in excluded]
+    if not frozen_infos:
+        return
+    with st.popover(f"Entrées fixes ({len(frozen_infos)})", width="content"):
+        for info in frozen_infos:
+            f_name = info.name
+            cur = float(st.session_state.features_dict.get(f_name, info.default_val))
+            if info.is_binary:
+                val = st.segmented_control(
+                    f_name,
+                    options=[0.0, 1.0],
+                    default=0.0 if cur < 0.5 else 1.0,
+                    format_func=_format_num,
+                    key=f"{key_prefix}_fz_{f_name}",
+                )
+                if val is not None:
+                    st.session_state.features_dict[f_name] = float(val)
+            elif info.is_discrete:
+                default_d = -1.0 if cur < -0.5 else (0.0 if cur < 0.5 else 1.0)
+                val = st.segmented_control(
+                    f_name,
+                    options=[-1.0, 0.0, 1.0],
+                    default=default_d,
+                    format_func=lambda v: f"{int(v):+d}" if v != 0 else "0",
+                    key=f"{key_prefix}_fz_{f_name}",
+                )
+                if val is not None:
+                    st.session_state.features_dict[f_name] = float(val)
+            else:
+                val = st.slider(
+                    f_name,
+                    min_value=float(info.min_val),
+                    max_value=float(info.max_val),
+                    value=float(np.clip(cur, info.min_val, info.max_val)),
+                    step=float(info.step_val),
+                    key=f"{key_prefix}_fz_{f_name}",
+                )
+                st.session_state.features_dict[f_name] = float(val)
 
 
 # ============================================================================
-# Sidebar: Model, Agents & NK Configuration
+# Session State Initialization
 # ============================================================================
 
-st.sidebar.markdown("## 🧠 Sélection du Modèle")
+
+def init_session_state() -> None:
+    defaults: dict[str, Any] = {
+        "features_dict": {},
+        "current_model_key": None,
+        "nk_session": None,
+        "selected_agent_idx": 0,
+        "sidebar_n_agents": 1,
+        "sidebar_nk_n": 12,
+        "sidebar_nk_k": 2,
+        "sidebar_nk_topology": "adjacent",
+        "sidebar_nk_seed": 42,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+init_session_state()
+
+
+# ============================================================================
+# Sidebar: Model Selection, Original Specs & NK Parameters
+# ============================================================================
+
+sb_head_l, sb_head_r = st.sidebar.columns([4, 1])
+with sb_head_l:
+    st.markdown("### Modèle")
+with sb_head_r:
+    if st.button("↻", help="Rafraîchir la liste des checkpoints", key="btn_refresh_models"):
+        discover_saved_models.clear()
+        st.rerun()
+
 active_device = resolve_device(os.environ.get("NEUROLS_DEVICE"))
-st.sidebar.caption(f"⚙️ {format_device_message(active_device)}")
+saved_models = discover_saved_models(
+    cwd=str(Path.cwd()),
+    env_ckpt_dir=os.environ.get("NEUROLS_CKPT_DIR", ""),
+)
 
-# Discover all saved checkpoints across registry & experiment directories
-saved_models = discover_saved_models()
 model_options: dict[str, str] = {}
 manifest_by_ref: dict[str, ModelManifest] = {}
 for m in saved_models:
-    display = f"📦 {m.experiment_name}/{m.model_name} ({m.policy_type}, M={m.n_agents}, N={m.n})"
+    prefix = _experiment_context_prefix(m)
+    n_tag = f", N={m.n}" if m.n > 0 else ""
+    display = f"{prefix}{m.experiment_name}/{m.model_name} ({m.policy_type}, M={m.n_agents}{n_tag})"
     ref = str(m.file_path.resolve()) if m.file_path else f"{m.experiment_name}:{m.model_name}"
+    if display in model_options:
+        display = f"{display} [{m.created_at[:10]}]"
     model_options[display] = ref
     manifest_by_ref[ref] = m
 
-model_options["🛠️ Créer un Modèle Personnalisé (À la volée)"] = "CUSTOM"
+model_options["Modèle personnalisé"] = "CUSTOM"
 
 option_labels = list(model_options.keys())
 default_idx = 0 if saved_models else len(option_labels) - 1
@@ -235,281 +522,852 @@ if env_model_query:
             break
 
 selected_model_label = st.sidebar.selectbox(
-    "Modèle à Inspecter :",
+    "Checkpoint",
     options=option_labels,
     index=default_idx,
+    label_visibility="collapsed",
 )
-
 model_ref = model_options[selected_model_label]
+selected_manifest = manifest_by_ref.get(model_ref)
 
-# Custom model creation UI if selected
+# Custom model controls
 custom_policy = "mlp"
-custom_features = "@default"
+custom_features = "@basic,peer_deltas"
+custom_hidden: tuple[int, ...] = (10, 5)
 if model_ref == "CUSTOM":
-    st.sidebar.markdown("### Configuration Personnalisée")
-    custom_policy = st.sidebar.selectbox(
-        "Type d'Architecture :",
-        ["linear", "mlp", "invariant"],
-        index=1,
-    )
-    custom_features = st.sidebar.text_input(
-        "Spécification des Features :",
-        value="@basic,best_locus,dist_others_barycentre,normalized_rank",
-        help="Ex: 'delta,ranked_delta', '@basic', '@all'",
-    )
-    model_key = f"CUSTOM:{custom_policy}:{custom_features}"
+    custom_policy = st.sidebar.selectbox("Architecture", ["linear", "mlp", "invariant"], index=1)
+    if custom_policy != "linear":
+        raw_hidden = st.sidebar.text_input("Couches cachées", value="10, 5")
+        parsed_h = [int(x.strip()) for x in raw_hidden.split(",") if x.strip().isdigit()]
+        custom_hidden = tuple(parsed_h) if parsed_h else (10, 5)
+    custom_features = st.sidebar.text_input("Features", value="@basic,peer_deltas")
+    custom_m = st.sidebar.slider("Agents (M)", min_value=1, max_value=12, key="sidebar_n_agents")
+    model_key = f"CUSTOM:{custom_policy}:{custom_hidden}:{custom_features}:{custom_m}"
 else:
     model_key = model_ref
 
-# Sync problem & agent defaults when switching to a saved checkpoint
-selected_manifest = manifest_by_ref.get(model_ref)
+# Restore original manifest defaults when switching models
 if st.session_state.current_model_key != model_key and selected_manifest is not None:
-    st.session_state["sidebar_n_agents"] = min(max(int(selected_manifest.n_agents or 1), 1), 8)
-    if selected_manifest.n >= 4:
-        st.session_state["sidebar_nk_n"] = min(int(selected_manifest.n), 64)
-        st.session_state["sidebar_nk_k"] = min(
-            int(selected_manifest.k), max(st.session_state["sidebar_nk_n"] - 1, 0)
+    _sync_manifest_nk_defaults(selected_manifest)
+
+# Load Inspector (always using native checkpoint n_agents to avoid weight shape mismatches)
+try:
+    inspector = load_inspector(
+        model_ref,
+        policy_type=custom_policy,
+        features=custom_features,
+        hidden_layers=custom_hidden,
+        n_agents=int(st.session_state["sidebar_n_agents"]) if model_ref == "CUSTOM" else 1,
+    )
+except Exception as e:
+    st.sidebar.error(f"Erreur de chargement : {e}")
+    st.stop()
+
+# Reset feature state on model switch
+if st.session_state.current_model_key != model_key:
+    st.session_state.current_model_key = model_key
+    _sync_feature_widgets(model_key, inspector.get_default_feature_vector())
+    st.session_state.nk_session = None
+
+# Ensure all feature keys exist
+for f_name, default_val in inspector.get_default_feature_vector().items():
+    if f_name not in st.session_state.features_dict:
+        st.session_state.features_dict[f_name] = default_val
+
+# Sidebar: Original Network Metadata
+if inspector.manifest is not None:
+    mf = inspector.manifest
+    sc = mf.strategy_config
+    tc = mf.training_config
+    pc = mf.problem_config
+    with st.sidebar.expander("Informations d'origine", expanded=True):
+        layers_str = (
+            f" {tuple(sc.get('hidden_layers', []))}" if mf.policy_type != "linear" else ""
+        )
+        st.markdown(
+            f"- **Politique** : `{mf.policy_type}{layers_str}` ({inspector.strategy.policy.num_parameters} params)\n"
+            f"- **Entrées (F={len(inspector.feature_names)})** : `{mf.features_summary}`\n"
+            f"- **Agents (M)** : `{mf.n_agents}`"
+            + (f" · `share_info={tc['share_info']}`" if "share_info" in tc else "")
+            + "\n"
+            f"- **Problème** : `N={mf.n}`, `K={mf.k}`, `{pc.get('topology', pc.get('interaction_type', 'adjacent'))}`, `seed={pc.get('seed', '—')}`\n"
+            f"- **Normalisation** : `remix={sc.get('remix', True)}`, `rescale={sc.get('rescale', True)}`\n"
+            f"- **Arrêt** : `max_steps={mf.stopping_conditions.get('max_steps', '—')}`, `local_opt={mf.stopping_conditions.get('stop_at_local_optimum', False)}`\n"
+            f"- **Entraînement** : `best={mf.best_fitness:.4f}`, `{mf.metrics.get('total_generations', '—')} gén.`, `pop={tc.get('popsize', '—')}`, `σ₀={tc.get('sigma0', '—')}`"
         )
 
-# Multi-Agent Configuration
+# Sidebar: NK Landscape Configuration (for Simulation NK tab)
 st.sidebar.markdown("---")
-st.sidebar.markdown("## 👥 Multi-Agents & Problème NK")
-n_agents = st.sidebar.slider(
-    "Nombre d'Agents (M) :",
-    min_value=1,
-    max_value=8,
-    key="sidebar_n_agents",
-    help="Si M > 1, active les métriques multi-agents (distance aux pairs, barycentres, classements).",
-)
+st.sidebar.markdown("### Paysage NK (Simulation)")
 
-# NK Landscape parameters
-nk_n = st.sidebar.number_input(
-    "Dimension N (bits) :",
-    min_value=4,
-    max_value=64,
-    key="sidebar_nk_n",
-    help="Nombre de variables binaires dans le problème NK.",
+native_m = inspector.n_agents
+can_vary_m = model_ref == "CUSTOM" or inspector.supports_agent_count(native_m + 1)
+if model_ref != "CUSTOM":
+    if can_vary_m:
+        max_m = max(12, native_m)
+        st.session_state["sidebar_n_agents"] = min(
+            max(int(st.session_state["sidebar_n_agents"]), 1), max_m
+        )
+        sim_n_agents = st.sidebar.slider(
+            "Agents (M)", min_value=1, max_value=max_m, key="sidebar_n_agents"
+        )
+    else:
+        sim_n_agents = native_m
+        st.sidebar.caption(f"Agents (M) : **{native_m}** *(fixé par les entrées du réseau)*")
+else:
+    sim_n_agents = int(st.session_state["sidebar_n_agents"])
+
+max_nk_n = max(128, int(st.session_state["sidebar_nk_n"]))
+nk_n = int(
+    st.sidebar.number_input(
+        "Dimension N", min_value=4, max_value=max_nk_n, step=1, key="sidebar_nk_n"
+    )
 )
 if st.session_state["sidebar_nk_k"] > max(nk_n - 1, 0):
     st.session_state["sidebar_nk_k"] = max(nk_n - 1, 0)
-nk_k = st.sidebar.slider(
-    "Degré d'Epistasie K :",
-    min_value=0,
-    max_value=max(nk_n - 1, 0),
-    key="sidebar_nk_k",
-    help="Nombre d'interactions épistatiques par locus (K=0: linéaire, K élevé: très accidenté).",
+nk_k = int(
+    st.sidebar.slider("Épistasie K", min_value=0, max_value=max(nk_n - 1, 0), key="sidebar_nk_k")
 )
 nk_topology = st.sidebar.selectbox(
-    "Topologie des Interactions :",
-    ["adjacent", "random"],
-    index=0,
+    "Topologie", ["adjacent", "random"], key="sidebar_nk_topology"
 )
-nk_seed = st.sidebar.number_input("Graine Aléatoire (Seed NK) :", value=42, step=1)
+nk_seed = int(st.sidebar.number_input("Seed NK", step=1, key="sidebar_nk_seed"))
 
-if st.sidebar.button("🎲 Nouveau Paysage NK & Redémarrage"):
-    st.session_state.nk_session = None
+sb_b1, sb_b2 = st.sidebar.columns(2)
+with sb_b1:
+    if st.button("Nouveau NK", width="stretch"):
+        st.session_state.nk_session = None
+with sb_b2:
+    if selected_manifest is not None and st.button("↺ Origine", width="stretch"):
+        _sync_manifest_nk_defaults(selected_manifest)
+        st.session_state.nk_session = None
+        st.rerun()
 
-# Load Inspector
-try:
-    inspector = load_inspector(
-        model_ref, policy_type=custom_policy, features=custom_features, n_agents=n_agents
+st.sidebar.markdown("---")
+st.sidebar.caption(format_device_message(active_device))
+
+
+# ============================================================================
+# Top Identity Bar
+# ============================================================================
+
+model_display_name = (
+    f"{inspector.manifest.experiment_name}/{inspector.manifest.model_name}"
+    if inspector.manifest
+    else f"custom/{inspector.strategy.policy_type}"
+)
+st.markdown(
+    f'<div class="neurols-header">'
+    f'<span class="neurols-title">NeuroLS · Analyse de Politique</span>'
+    f'<span class="neurols-model-tag">{model_display_name}</span>'
+    f"</div>",
+    unsafe_allow_html=True,
+)
+
+chips: list[str] = [
+    f"<b>Politique</b> {inspector.strategy.policy_type}"
+    + (
+        f" {list(inspector.strategy.hidden_layers)}"
+        if inspector.strategy.policy_type != "linear"
+        else ""
+    ),
+    f"<b>Paramètres</b> {inspector.strategy.policy.num_parameters}",
+    f"<b>Entrées</b> F={len(inspector.feature_names)}",
+    f"<b>Agents</b> M={inspector.n_agents}",
+]
+if inspector.manifest is not None:
+    mf = inspector.manifest
+    topo_orig = mf.problem_config.get(
+        "topology", mf.problem_config.get("interaction_type", "adjacent")
     )
-except Exception as e:
-    st.sidebar.error(f"Erreur de chargement du modèle : {e}")
-    st.stop()
+    if mf.n > 0:
+        chips.append(f"<b>NK d'origine</b> N={mf.n}, K={mf.k}, {topo_orig}")
+    chips.append(f"<b>Fitness entraînée</b> {mf.best_fitness:.4f}")
+    if mf.metrics.get("total_generations") is not None:
+        chips.append(f"<b>Générations</b> {mf.metrics['total_generations']}")
 
-# Detect model change to reset features
-if st.session_state.current_model_key != model_key:
-    st.session_state.current_model_key = model_key
-    st.session_state.features_dict = inspector.get_default_feature_vector()
-    st.session_state.nk_session = None
+chips_html = "".join(f'<span class="spec-chip">{c}</span>' for c in chips)
+st.markdown(f'<div class="spec-strip">{chips_html}</div>', unsafe_allow_html=True)
 
-# Ensure all current feature names exist in session state
-default_features = inspector.get_default_feature_vector()
-for feat_name, default_val in default_features.items():
-    if feat_name not in st.session_state.features_dict:
-        st.session_state.features_dict[feat_name] = default_val
 
-# Sidebar Model Specs Overview
-with st.sidebar.expander("ℹ️ Spécifications du Réseau", expanded=False):
-    st.markdown(f"**Politique :** `{inspector.strategy.policy_type}`")
-    st.markdown(f"**Nombre de Paramètres :** `{inspector.strategy.policy.num_parameters}`")
-    st.markdown(f"**Nombre d'Entrées (F) :** `{len(inspector.feature_names)}`")
-    if inspector.manifest:
-        st.markdown(f"**Meilleure Fitness Entraînée :** `{inspector.manifest.best_fitness:.4f}`")
-        st.markdown(
-            f"**Générations :** `{inspector.manifest.metrics.get('total_generations', 'N/A')}`"
+# ============================================================================
+# Fragment 1: Courbes 2D (Multi-Courbes Flexibles)
+# ============================================================================
+
+
+@st.fragment
+def render_curves_2d_tab() -> None:
+    f_names = inspector.feature_names
+    n_feats = len(f_names)
+
+    # Top control row
+    c_x, c_y_mode, c_cmp, c_fz = st.columns([2.2, 1.5, 2.0, 1.3], vertical_alignment="bottom")
+    with c_x:
+        target_feat = st.selectbox("Axe X", options=f_names, index=0, key="c2d_feat_x")
+    with c_y_mode:
+        y_mode = st.segmented_control(
+            "Ordonnée",
+            options=["Score", "σ(Score)"],
+            default="Score",
+            key="c2d_y_mode",
+        )
+        use_prob = y_mode == "σ(Score)"
+    with c_cmp:
+        cmp_options = ["Unique"]
+        if n_feats >= 2:
+            cmp_options.append("1 paramètre")
+        if n_feats >= 3:
+            cmp_options.append("2 paramètres")
+        cmp_mode = st.segmented_control(
+            "Séries",
+            options=cmp_options,
+            default="1 paramètre" if n_feats >= 2 else "Unique",
+            key="c2d_cmp_mode",
+        )
+        cmp_mode = cmp_mode or "Unique"
+
+    target_info = inspector.get_feature_info(target_feat)
+    other_feats = [f for f in f_names if f != target_feat]
+
+    # Parameterized series selection
+    series_configs: list[tuple[str, dict[str, float]]] = []
+    varied_feats: set[str] = {target_feat}
+
+    if cmp_mode in ("1 paramètre", "2 paramètres") and other_feats:
+        with st.container(border=True):
+            if cmp_mode == "1 paramètre":
+                p1_col, v1_col = st.columns([1.4, 3.0], vertical_alignment="center")
+                with p1_col:
+                    p1_feat = st.selectbox("Paramètre", options=other_feats, key="c2d_p1")
+                p1_info = inspector.get_feature_info(p1_feat)
+                varied_feats.add(p1_feat)
+                with v1_col:
+                    p1_vals = _render_param_values_selector(
+                        p1_info, key_prefix=f"c2d_p1_{p1_feat}", default_n_levels=5
+                    )
+                for v1 in p1_vals:
+                    series_configs.append((f"{p1_feat} = {_format_num(v1)}", {p1_feat: v1}))
+            else:
+                p_col1, p_col2 = st.columns(2, gap="medium")
+                with p_col1:
+                    p1_feat = st.selectbox("Paramètre 1", options=other_feats, index=0, key="c2d_p1m")
+                    p1_info = inspector.get_feature_info(p1_feat)
+                    p1_vals = _render_param_values_selector(
+                        p1_info, key_prefix=f"c2d_p1m_{p1_feat}", default_n_levels=3
+                    )
+                other_p2 = [f for f in other_feats if f != p1_feat]
+                with p_col2:
+                    p2_feat = st.selectbox("Paramètre 2", options=other_p2, index=0, key="c2d_p2m")
+                    p2_info = inspector.get_feature_info(p2_feat)
+                    p2_vals = _render_param_values_selector(
+                        p2_info, key_prefix=f"c2d_p2m_{p2_feat}", default_n_levels=3
+                    )
+                varied_feats.update((p1_feat, p2_feat))
+
+                filter_valid_peers = False
+                if p1_info.canonical_name == "peer_deltas" and p2_info.canonical_name == "peer_deltas":
+                    filter_valid_peers = st.checkbox(
+                        "Combinaisons physiques (au plus un 0 = soi)",
+                        value=True,
+                        key="c2d_valid_peers",
+                    )
+
+                for v1, v2 in itertools.product(p1_vals, p2_vals):
+                    if filter_valid_peers and v1 == 0.0 and v2 == 0.0:
+                        continue
+                    lbl = f"{p1_feat}={_format_num(v1)}, {p2_feat}={_format_num(v2)}"
+                    series_configs.append((lbl, {p1_feat: v1, p2_feat: v2}))
+
+    with c_fz:
+        _render_frozen_features_popover(inspector, excluded=varied_feats, key_prefix="c2d")
+
+    # Secondary options bar (bounds, resolution, overlays)
+    opt_c1, opt_c2, opt_c3, opt_c4, opt_c5 = st.columns(
+        [1.1, 1.1, 1.2, 1.2, 1.2], vertical_alignment="center"
+    )
+    with opt_c1:
+        x_min = st.number_input(
+            "X min", value=float(target_info.min_val), step=0.1, key=f"c2d_xmin_{target_feat}"
+        )
+    with opt_c2:
+        x_max = st.number_input(
+            "X max", value=float(target_info.max_val), step=0.1, key=f"c2d_xmax_{target_feat}"
+        )
+    with opt_c3:
+        n_pts = st.slider("Points", min_value=25, max_value=300, value=120, step=5, key="c2d_npts")
+    with opt_c4:
+        show_zeros = st.checkbox("Seuils S = 0", value=True, key="c2d_zeros")
+    with opt_c5:
+        show_curr = st.checkbox("Point courant", value=True, key="c2d_curr")
+
+    # Compute curves in a single batched forward pass
+    multi_res = inspector.compute_sensitivity_curves(
+        target_feature=target_feat,
+        base_features=st.session_state.features_dict,
+        series_configs=series_configs,
+        min_val=x_min,
+        max_val=x_max,
+        num_points=n_pts,
+    )
+
+    # Metrics row for single-curve mode
+    if len(multi_res.curves) == 1:
+        c0 = multi_res.curves[0]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("X courant", f"{multi_res.current_x:.3f}")
+        disp_curr = _sigmoid(multi_res.current_score) if use_prob else multi_res.current_score
+        m2.metric("σ(S)" if use_prob else "Score S(X)", f"{disp_curr:+.4f}" if not use_prob else f"{disp_curr:.2%}")
+        m3.metric("Pente ∂S/∂X", f"{multi_res.local_gradient:+.4f}")
+        z_str = ", ".join(f"{z:.3f}" for z in c0.zero_crossings) if c0.zero_crossings else "Aucun"
+        m4.metric("Seuil(s) S = 0", z_str)
+
+    # Build Plotly figure
+    fig = go.Figure()
+    ref_y = 0.5 if use_prob else 0.0
+    fig.add_hline(
+        y=ref_y,
+        line_dash="dash",
+        line_color="rgba(148, 163, 184, 0.75)",
+        line_width=1.2,
+    )
+
+    n_curves = len(multi_res.curves)
+    for idx, series in enumerate(multi_res.curves):
+        color = CURVE_PALETTE[idx % len(CURVE_PALETTE)]
+        y_vals = _transform_scores(series.scores, use_prob)
+        fig.add_trace(
+            go.Scatter(
+                x=multi_res.x_values,
+                y=y_vals,
+                mode="lines",
+                name=series.label,
+                line=dict(color=color, width=2.6 if n_curves <= 5 else 2.0),
+                hovertemplate=(
+                    f"<b>{series.label}</b><br>"
+                    f"{target_feat}: %{{x:.3f}}<br>"
+                    + ("σ(S): %{y:.2%}" if use_prob else "Score: %{y:+.4f}")
+                    + "<extra></extra>"
+                ),
+            )
+        )
+        if show_zeros and series.zero_crossings:
+            fig.add_trace(
+                go.Scatter(
+                    x=series.zero_crossings,
+                    y=[ref_y] * len(series.zero_crossings),
+                    mode="markers",
+                    name=f"S=0 ({series.label})",
+                    showlegend=False,
+                    marker=dict(color=color, size=8, symbol="circle-open", line=dict(width=2)),
+                    hovertemplate=f"<b>Seuil S=0</b> ({series.label})<br>{target_feat} = %{{x:.3f}}<extra></extra>",
+                )
+            )
+
+    if show_curr:
+        curr_y = _sigmoid(multi_res.current_score) if use_prob else multi_res.current_score
+        fig.add_trace(
+            go.Scatter(
+                x=[multi_res.current_x],
+                y=[curr_y],
+                mode="markers",
+                name="Point courant",
+                marker=dict(
+                    color="#F59E0B",
+                    size=11,
+                    symbol="diamond",
+                    line=dict(color="#111827", width=1.5),
+                ),
+                hovertemplate=(
+                    f"<b>Point courant</b><br>{target_feat}: %{{x:.3f}}<br>"
+                    + ("σ(S): %{y:.2%}" if use_prob else "Score: %{y:+.4f}")
+                    + "<extra></extra>"
+                ),
+            )
         )
 
+    fig.update_layout(
+        **PLOT_BASE_LAYOUT,
+        xaxis_title=target_feat,
+        yaxis_title="Probabilité σ(S)" if use_prob else "Score (logit)",
+        hovermode="closest",
+        height=470,
+        margin=dict(l=45, r=20, t=20, b=45),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
+        ),
+        xaxis=dict(showgrid=True, gridcolor="rgba(148,163,184,0.18)"),
+        yaxis=dict(showgrid=True, gridcolor="rgba(148,163,184,0.18)"),
+    )
+    st.plotly_chart(fig, width="stretch")
+
+    # Compact summary table for multi-curve mode
+    if n_curves > 1:
+        rows = []
+        for s in multi_res.curves:
+            rows.append(
+                {
+                    "Série": s.label,
+                    "Min": round(_sigmoid(s.min_score) if use_prob else s.min_score, 4),
+                    "Max": round(_sigmoid(s.max_score) if use_prob else s.max_score, 4),
+                    "Seuil(s) S = 0": ", ".join(f"{z:.3f}" for z in s.zero_crossings) or "—",
+                }
+            )
+        st.dataframe(rows, width="stretch", hide_index=True)
+
 
 # ============================================================================
-# Main Header
+# Fragment 2: Surface & Courbes 3D
 # ============================================================================
 
-st.markdown(
-    '<div class="main-title">🧠 NeuroLS • Studio d\'Interprétabilité & Raisonnement</div>',
-    unsafe_allow_html=True,
-)
-st.markdown(
-    '<div class="sub-title">Inspectez et contrôlez chaque entrée du réseau, analysez les courbes de sensibilité '
-    "et testez la politique en conditions réelles sur un paysage NK interactif.</div>",
-    unsafe_allow_html=True,
-)
 
+@st.fragment
+def render_surface_3d_tab() -> None:
+    f_names = inspector.feature_names
+    if len(f_names) < 2:
+        st.info("La visualisation 3D requiert au moins 2 entrées dans le modèle.")
+        return
 
-# ============================================================================
-# Main Tabs
-# ============================================================================
+    c_x, c_y, c_view, c_z, c_fz = st.columns(
+        [1.6, 1.6, 2.0, 1.3, 1.2], vertical_alignment="bottom"
+    )
+    with c_x:
+        feat_x = st.selectbox("Axe X", options=f_names, index=0, key="s3d_fx")
+    other_for_y = [f for f in f_names if f != feat_x]
+    with c_y:
+        feat_y = st.selectbox("Axe Y", options=other_for_y, index=0, key="s3d_fy")
+    with c_view:
+        view_mode = st.segmented_control(
+            "Rendu",
+            options=["Surface 3D", "Courbes 3D", "Contours 2D"],
+            default="Surface 3D",
+            key="s3d_view",
+        )
+        view_mode = view_mode or "Surface 3D"
+    with c_z:
+        z_mode = st.segmented_control(
+            "Axe Z",
+            options=["Score", "σ(Score)"],
+            default="Score",
+            key="s3d_zmode",
+        )
+        use_prob = z_mode == "σ(Score)"
 
-tab_control, tab_curves, tab_real_nk = st.tabs(
-    [
-        "🎛️ Contrôle des Entrées & Décision",
-        "📈 Analyse de Sensibilité & Courbe Per-Action",
-        "🌐 Test en Conditions Réelles (NK)",
-    ]
-)
+    info_x = inspector.get_feature_info(feat_x)
+    info_y = inspector.get_feature_info(feat_y)
 
+    # Optional 3rd parameter slicing (for M >= 2 / F >= 3 models)
+    remaining_for_p3 = [f for f in f_names if f not in (feat_x, feat_y)]
+    slice_configs: list[tuple[str, dict[str, float]]] = []
+    varied_feats: set[str] = {feat_x, feat_y}
 
-# ============================================================================
-# TAB 1: Contrôle des Entrées & Décision du Réseau
-# ============================================================================
+    if remaining_for_p3:
+        with st.container(border=True):
+            p3_c1, p3_c2 = st.columns([1.4, 3.0], vertical_alignment="center")
+            with p3_c1:
+                p3_choice = st.selectbox(
+                    "3e paramètre (tranches)",
+                    options=["Aucun", *remaining_for_p3],
+                    index=0,
+                    key="s3d_p3",
+                )
+            if p3_choice != "Aucun":
+                p3_info = inspector.get_feature_info(p3_choice)
+                varied_feats.add(p3_choice)
+                with p3_c2:
+                    p3_vals = _render_param_values_selector(
+                        p3_info, key_prefix=f"s3d_p3_{p3_choice}", default_n_levels=3
+                    )
+                for v3 in p3_vals:
+                    slice_configs.append((f"{p3_choice} = {_format_num(v3)}", {p3_choice: v3}))
 
-with tab_control:
-    st.markdown("### 🎛️ Contrôle Séparé de Chaque Entrée du Réseau")
-    st.caption(
-        "Ce panneau s'adapte automatiquement aux features du modèle. Réglez chaque feature indépendamment, "
-        "testez des combinaisons spécifiques ou lancez des perturbations aléatoires pour comprendre la logique du réseau."
+    with c_fz:
+        _render_frozen_features_popover(inspector, excluded=varied_feats, key_prefix="s3d")
+
+    # Compact bounds & rendering options row
+    b1, b2, b3, b4, b5 = st.columns([1.2, 1.1, 1.1, 1.1, 1.1], vertical_alignment="center")
+    with b1:
+        with st.popover("Bornes X / Y"):
+            x_min = st.number_input("X min", value=float(info_x.min_val), step=0.1, key=f"s3d_xmin_{feat_x}")
+            x_max = st.number_input("X max", value=float(info_x.max_val), step=0.1, key=f"s3d_xmax_{feat_x}")
+            y_min = st.number_input("Y min", value=float(info_y.min_val), step=0.1, key=f"s3d_ymin_{feat_y}")
+            y_max = st.number_input("Y max", value=float(info_y.max_val), step=0.1, key=f"s3d_ymax_{feat_y}")
+    with b2:
+        grid_res = st.slider("Résolution", min_value=12, max_value=55, value=30, step=2, key="s3d_res")
+    with b3:
+        show_zero_plane = st.checkbox(
+            "Plan Z = 0" if not use_prob else "Plan σ = 0.5",
+            value=True,
+            disabled=(view_mode == "Contours 2D"),
+            key="s3d_zplane",
+        )
+    with b4:
+        show_proj = st.checkbox(
+            "Contours au sol",
+            value=True,
+            disabled=(view_mode != "Surface 3D"),
+            key="s3d_proj",
+        )
+    with b5:
+        show_curr_3d = st.checkbox("Point courant", value=True, key="s3d_curr")
+
+    # Choose explicit Y values for 3D curves when Y is discrete/binary
+    explicit_y: list[float] | None = None
+    grid_size_y = grid_res
+    if view_mode == "Courbes 3D":
+        if info_y.is_binary:
+            explicit_y = [0.0, 1.0]
+        elif info_y.is_discrete:
+            explicit_y = [-1.0, 0.0, 1.0]
+        else:
+            grid_size_y = min(grid_res, 11)
+    elif view_mode == "Surface 3D" and (info_y.is_binary or info_y.is_discrete):
+        explicit_y = [0.0, 1.0] if info_y.is_binary else [-1.0, 0.0, 1.0]
+
+    surf_res = inspector.compute_sensitivity_surfaces(
+        feat1=feat_x,
+        feat2=feat_y,
+        base_features=st.session_state.features_dict,
+        slice_configs=slice_configs,
+        range1=(x_min, x_max),
+        range2=(y_min, y_max),
+        grid_size_x=grid_res,
+        grid_size_y=grid_size_y,
+        explicit_y=explicit_y,
     )
 
-    # Global Randomization / Reset Toolbar
-    tb_c1, tb_c2, tb_c3, tb_c4 = st.columns([1.5, 1.5, 1.5, 3.5])
-    with tb_c1:
-        if st.button("🎲 Tout Aléatoire", use_container_width=True):
-            st.session_state.features_dict = inspector.sample_random_feature_vector()
-            st.rerun()
-    with tb_c2:
-        if st.button("↺ Remise à Zéro", use_container_width=True):
-            for k in st.session_state.features_dict:
-                st.session_state.features_dict[k] = 0.0
-            st.rerun()
-    with tb_c3:
-        if st.button("🎯 Valeurs Typiques", use_container_width=True):
-            st.session_state.features_dict = inspector.get_default_feature_vector()
-            st.rerun()
+    z_label = "σ(Score)" if use_prob else "Score (logit)"
+    ref_z = 0.5 if use_prob else 0.0
+    cx, cy, cz_raw = surf_res.current_point
+    cz = _sigmoid(cz_raw) if use_prob else cz_raw
+    n_slices = len(surf_res.slices)
 
-    st.markdown("---")
+    if view_mode == "Surface 3D":
+        fig = go.Figure()
+        for idx, sl in enumerate(surf_res.slices):
+            z_grid = _transform_grid(sl.scores_grid, use_prob)
+            opacity = 0.94 if n_slices == 1 else max(0.55, 0.85 - 0.08 * idx)
+            cscale = SURFACE_SCALES[idx % len(SURFACE_SCALES)]
+            contours_cfg = (
+                dict(z=dict(show=True, usecolormap=True, project_z=True))
+                if (show_proj and n_slices == 1)
+                else None
+            )
+            fig.add_trace(
+                go.Surface(
+                    x=surf_res.grid_x,
+                    y=surf_res.grid_y,
+                    z=z_grid,
+                    name=sl.label,
+                    colorscale=cscale,
+                    reversescale=(cscale == "RdBu"),
+                    opacity=opacity,
+                    showscale=(idx == 0),
+                    colorbar=dict(title=z_label, len=0.72) if idx == 0 else None,
+                    contours=contours_cfg,
+                    hovertemplate=(
+                        f"<b>{sl.label}</b><br>"
+                        f"{feat_x}: %{{x:.3f}}<br>"
+                        f"{feat_y}: %{{y:.3f}}<br>"
+                        f"{z_label}: %{{z:.4f}}<extra></extra>"
+                    ),
+                )
+            )
 
-    col_inputs, col_output = st.columns([1.3, 1.0], gap="large")
+        if show_zero_plane:
+            z_plane = [[ref_z, ref_z], [ref_z, ref_z]]
+            fig.add_trace(
+                go.Surface(
+                    x=[surf_res.grid_x[0], surf_res.grid_x[-1]],
+                    y=[surf_res.grid_y[0], surf_res.grid_y[-1]],
+                    z=z_plane,
+                    name=f"Z = {ref_z}",
+                    showscale=False,
+                    opacity=0.22,
+                    colorscale=[[0, "#94A3B8"], [1, "#94A3B8"]],
+                    hoverinfo="skip",
+                )
+            )
 
-    # Left: Dynamic Input Sliders & Individual Randomizers
-    with col_inputs:
-        st.markdown("#### ⚙️ Entrées du Modèle")
+        if show_curr_3d:
+            fig.add_trace(
+                go.Scatter3d(
+                    x=[cx],
+                    y=[cy],
+                    z=[cz],
+                    mode="markers",
+                    name="Point courant",
+                    marker=dict(size=6, color="#F59E0B", symbol="diamond", line=dict(color="#111827", width=1)),
+                )
+            )
 
-        # Group features by category
-        action_feats = [info for info in inspector.feature_infos if info.category == "action"]
-        agent_feats = [info for info in inspector.feature_infos if info.category == "agent"]
-        context_feats = [info for info in inspector.feature_infos if info.category == "context"]
+        fig.update_layout(
+            **PLOT_BASE_LAYOUT,
+            height=580,
+            margin=dict(l=0, r=0, t=20, b=0),
+            scene=dict(
+                xaxis_title=feat_x,
+                yaxis_title=feat_y,
+                zaxis_title=z_label,
+                camera=dict(eye=dict(x=1.55, y=-1.55, z=1.15)),
+            ),
+            legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig, width="stretch")
 
-        def render_feature_group(group_title: str, infos: list[Any]) -> None:
+    elif view_mode == "Courbes 3D":
+        fig = go.Figure()
+        for s_idx, sl in enumerate(surf_res.slices):
+            z_grid = _transform_grid(sl.scores_grid, use_prob)
+            for y_idx, y_val in enumerate(surf_res.grid_y):
+                color = (
+                    CURVE_PALETTE[s_idx % len(CURVE_PALETTE)]
+                    if n_slices > 1
+                    else CURVE_PALETTE[y_idx % len(CURVE_PALETTE)]
+                )
+                trace_name = (
+                    sl.label if n_slices > 1 else f"{feat_y} = {_format_num(y_val)}"
+                )
+                fig.add_trace(
+                    go.Scatter3d(
+                        x=surf_res.grid_x,
+                        y=[y_val] * len(surf_res.grid_x),
+                        z=z_grid[y_idx],
+                        mode="lines",
+                        name=trace_name,
+                        legendgroup=sl.label if n_slices > 1 else str(y_idx),
+                        showlegend=(y_idx == 0) if n_slices > 1 else True,
+                        line=dict(color=color, width=5),
+                        hovertemplate=(
+                            f"<b>{sl.label}</b><br>"
+                            f"{feat_x}: %{{x:.3f}}<br>"
+                            f"{feat_y}: %{{y:.3f}}<br>"
+                            f"{z_label}: %{{z:.4f}}<extra></extra>"
+                        ),
+                    )
+                )
+
+        if show_zero_plane:
+            fig.add_trace(
+                go.Surface(
+                    x=[surf_res.grid_x[0], surf_res.grid_x[-1]],
+                    y=[surf_res.grid_y[0], surf_res.grid_y[-1]],
+                    z=[[ref_z, ref_z], [ref_z, ref_z]],
+                    showscale=False,
+                    opacity=0.18,
+                    colorscale=[[0, "#94A3B8"], [1, "#94A3B8"]],
+                    hoverinfo="skip",
+                )
+            )
+
+        if show_curr_3d:
+            fig.add_trace(
+                go.Scatter3d(
+                    x=[cx],
+                    y=[cy],
+                    z=[cz],
+                    mode="markers",
+                    name="Point courant",
+                    marker=dict(size=6, color="#F59E0B", symbol="diamond"),
+                )
+            )
+
+        fig.update_layout(
+            **PLOT_BASE_LAYOUT,
+            height=580,
+            margin=dict(l=0, r=0, t=20, b=0),
+            scene=dict(
+                xaxis_title=feat_x,
+                yaxis_title=feat_y,
+                zaxis_title=z_label,
+                camera=dict(eye=dict(x=1.6, y=-1.6, z=1.1)),
+            ),
+            legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig, width="stretch")
+
+    else:
+        # 2D Contours (single or multi-panel when 3rd parameter slices exist)
+        cols_n = min(n_slices, 3)
+        rows_n = math.ceil(n_slices / cols_n)
+        fig = make_subplots(
+            rows=rows_n,
+            cols=cols_n,
+            subplot_titles=[sl.label for sl in surf_res.slices] if n_slices > 1 else None,
+            horizontal_spacing=0.08,
+            vertical_spacing=0.12,
+        )
+        all_vals = [
+            v
+            for sl in surf_res.slices
+            for row in _transform_grid(sl.scores_grid, use_prob)
+            for v in row
+        ]
+        zmin_g, zmax_g = min(all_vals), max(all_vals)
+
+        for idx, sl in enumerate(surf_res.slices):
+            r = idx // cols_n + 1
+            c = idx % cols_n + 1
+            z_grid = _transform_grid(sl.scores_grid, use_prob)
+            fig.add_trace(
+                go.Contour(
+                    x=surf_res.grid_x,
+                    y=surf_res.grid_y,
+                    z=z_grid,
+                    zmin=zmin_g,
+                    zmax=zmax_g,
+                    colorscale="RdBu",
+                    reversescale=True,
+                    contours=dict(showlabels=True),
+                    showscale=(idx == 0),
+                    colorbar=dict(title=z_label) if idx == 0 else None,
+                ),
+                row=r,
+                col=c,
+            )
+            if show_curr_3d:
+                fig.add_trace(
+                    go.Scatter(
+                        x=[cx],
+                        y=[cy],
+                        mode="markers",
+                        showlegend=(idx == 0),
+                        name="Point courant",
+                        marker=dict(
+                            color="#F59E0B",
+                            size=9,
+                            symbol="diamond",
+                            line=dict(color="#111827", width=1.5),
+                        ),
+                    ),
+                    row=r,
+                    col=c,
+                )
+            fig.update_xaxes(title_text=feat_x, row=r, col=c)
+            if c == 1:
+                fig.update_yaxes(title_text=feat_y, row=r, col=c)
+
+        fig.update_layout(
+            **PLOT_BASE_LAYOUT,
+            height=460 * rows_n,
+            margin=dict(l=45, r=20, t=35, b=45),
+        )
+        st.plotly_chart(fig, width="stretch")
+
+
+# ============================================================================
+# Fragment 3: Contrôle & Attribution
+# ============================================================================
+
+
+@st.fragment
+def render_control_tab() -> None:
+    tb1, tb2, tb3, _ = st.columns([1.1, 1.1, 1.1, 4.7])
+    with tb1:
+        if st.button("Aléatoire", width="stretch", key="btn_rnd_all"):
+            _sync_feature_widgets(model_key, inspector.sample_random_feature_vector())
+            st.rerun(scope="fragment")
+    with tb2:
+        if st.button("Zéro", width="stretch", key="btn_zero_all"):
+            _sync_feature_widgets(model_key, {k: 0.0 for k in inspector.feature_names})
+            st.rerun(scope="fragment")
+    with tb3:
+        if st.button("Défaut", width="stretch", key="btn_def_all"):
+            _sync_feature_widgets(model_key, inspector.get_default_feature_vector())
+            st.rerun(scope="fragment")
+
+    col_in, col_out = st.columns([1.25, 1.0], gap="large")
+
+    with col_in:
+        groups = [
+            ("Action", [i for i in inspector.feature_infos if i.category == "action"]),
+            ("Agent / Groupe", [i for i in inspector.feature_infos if i.category == "agent"]),
+            ("Contexte", [i for i in inspector.feature_infos if i.category == "context"]),
+        ]
+        for g_title, infos in groups:
             if not infos:
-                return
-            st.markdown(f"##### {group_title}")
+                continue
+            st.markdown(f"##### {g_title}")
             for info in infos:
                 f_name = info.name
+                w_key = f"ctrl_{model_key}_{f_name}"
                 cur_val = float(st.session_state.features_dict.get(f_name, info.default_val))
+                if w_key not in st.session_state:
+                    st.session_state[w_key] = cur_val
 
-                fc1, fc2 = st.columns([4.2, 0.8])
+                fc1, fc2 = st.columns([5.2, 0.7], vertical_alignment="bottom")
                 with fc1:
                     if info.is_binary:
-                        val = st.radio(
-                            f"{f_name} : {info.description}",
+                        val = st.segmented_control(
+                            f_name,
                             options=[0.0, 1.0],
-                            index=0 if cur_val == 0.0 else 1,
-                            horizontal=True,
-                            key=f"slider_{f_name}",
-                            help=f"Formule: {info.formula}",
+                            format_func=_format_num,
+                            key=w_key,
+                            help=f"{info.description} · {info.formula}",
                         )
+                        if val is not None:
+                            st.session_state.features_dict[f_name] = float(val)
                     elif info.is_discrete:
-                        discrete_idx = 0 if cur_val < -0.5 else (1 if cur_val < 0.5 else 2)
-                        val = st.radio(
-                            f"{f_name} : {info.description}",
+                        val = st.segmented_control(
+                            f_name,
                             options=[-1.0, 0.0, 1.0],
-                            index=discrete_idx,
-                            horizontal=True,
-                            key=f"slider_{f_name}",
-                            help=f"Formule: {info.formula}",
+                            format_func=lambda v: f"{int(v):+d}" if v != 0 else "0",
+                            key=w_key,
+                            help=f"{info.description} · {info.formula}",
                         )
+                        if val is not None:
+                            st.session_state.features_dict[f_name] = float(val)
                     else:
                         val = st.slider(
-                            f"{f_name} : {info.description}",
+                            f_name,
                             min_value=float(info.min_val),
                             max_value=float(info.max_val),
-                            value=float(cur_val),
                             step=float(info.step_val),
-                            key=f"slider_{f_name}",
-                            help=f"Formule: {info.formula}",
+                            key=w_key,
+                            help=f"{info.description} · {info.formula}",
                         )
-                    st.session_state.features_dict[f_name] = float(val)
-
+                        st.session_state.features_dict[f_name] = float(val)
                 with fc2:
-                    st.write("")  # Spacing alignment
-                    st.write("")
-                    if st.button(
-                        "🎲", key=f"rnd_{f_name}", help=f"Tirer une valeur aléatoire pour {f_name}"
-                    ):
-                        st.session_state.features_dict[f_name] = sample_feature_value(f_name)
-                        st.rerun()
+                    if st.button("🎲", key=f"rnd_{model_key}_{f_name}", help=f"Aléatoire ({f_name})"):
+                        sampled = sample_feature_value(f_name)
+                        st.session_state.features_dict[f_name] = sampled
+                        st.session_state[w_key] = sampled
+                        st.rerun(scope="fragment")
 
-        render_feature_group("🎯 Features Spécifiques à l'Action", action_feats)
-        if agent_feats:
-            render_feature_group("👥 Features d'Agent & Multi-Agents", agent_feats)
-        if context_feats:
-            render_feature_group("⏱️ Features de Contexte Temporel & Stagnation", context_feats)
-
-    # Right: Network Output & Explainability Breakdown
-    with col_output:
-        st.markdown("#### 📊 Résultat & Raisonnement du Réseau")
-
-        # Evaluate model on current feature values
-        eval_result = inspector.evaluate_single_action(st.session_state.features_dict)
-
-        # Big Metric Display
-        score_val = eval_result.score
-        score_class = "score-badge-pos" if eval_result.is_positive else "score-badge-neg"
-        verdict = (
-            "FAVORISÉE (CANDIDATE AU CHOIX)" if eval_result.is_positive else "DÉFAVORISÉE / REJETÉE"
-        )
+    with col_out:
+        eval_res = inspector.evaluate_single_action(st.session_state.features_dict)
+        badge_cls = "badge-pos" if eval_res.is_positive else "badge-neg"
+        verdict = "Favorisée (S > 0)" if eval_res.is_positive else "Défavorisée (S ≤ 0)"
+        prob = eval_res.confidence_probability or _sigmoid(eval_res.score)
 
         st.markdown(
             f"""
-            <div class="metric-card">
-                <div style="font-size: 0.9rem; color: #64748B; font-weight: 600;">SCORE UNIQUE (LOGIT DU RÉSEAU)</div>
-                <div style="font-size: 2.5rem; font-weight: 800; margin: 0.2rem 0;">{score_val:+.4f}</div>
-                <div><span class="{score_class}">Verdict: {verdict}</span></div>
-                <div style="margin-top: 0.5rem; font-size: 0.85rem; color: #64748B;">
-                    Équivalent Sigmoïde σ(Score) : <b>{eval_result.confidence_probability:.2%}</b>
-                </div>
+            <div class="score-card">
+                <div class="score-label">Sortie du réseau (Logit)</div>
+                <div class="score-value">{eval_res.score:+.4f}</div>
+                <span class="{badge_cls}">{verdict}</span>
+                <span style="margin-left: 0.7rem; font-size: 0.85rem; opacity: 0.8;">
+                    σ(S) = <b>{prob:.2%}</b>
+                </span>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        # Linear Breakdown Waterfall if Linear
-        if eval_result.linear_breakdown is not None:
-            st.markdown("##### 🔍 Décomposition Linéaire des Contributions")
-            st.caption(
-                "Chaque composante contribue exactement par : Contribution = Poids w_i × Valeur x_i."
-            )
-
-            items = list(eval_result.linear_breakdown.items())
-            if eval_result.linear_bias is not None:
-                items.append(("Biais (w0)", eval_result.linear_bias))
-
+        # Linear exact decomposition
+        if eval_res.linear_breakdown is not None:
+            st.markdown("##### Contributions linéaires (wᵢ · xᵢ)")
+            items = list(eval_res.linear_breakdown.items())
+            if eval_res.linear_bias is not None:
+                items.append(("biais", eval_res.linear_bias))
             names = [it[0] for it in items]
             contribs = [it[1] for it in items]
             colors = ["#10B981" if c >= 0 else "#EF4444" for c in contribs]
 
-            fig_linear = go.Figure(
+            fig_lin = go.Figure(
                 go.Bar(
                     x=contribs,
                     y=names,
@@ -519,252 +1377,96 @@ with tab_control:
                     textposition="auto",
                 )
             )
-            fig_linear.update_layout(
-                margin=dict(l=10, r=10, t=10, b=10),
-                height=260,
-                xaxis_title="Contribution au score",
+            fig_lin.update_layout(
+                **PLOT_BASE_LAYOUT,
+                margin=dict(l=10, r=10, t=8, b=30),
+                height=max(200, 34 * len(names) + 40),
+                xaxis_title="Contribution",
                 yaxis=dict(autorange="reversed"),
             )
-            st.plotly_chart(fig_linear, use_container_width=True)
+            st.plotly_chart(fig_lin, width="stretch")
 
-        # Gradient sensitivity bar chart
-        st.markdown("##### Sensibilité des entrées (|gradient|)")
-        st.caption("Impact local de chaque entrée sur le score calculé.")
-
-        sens_items = sorted(
-            eval_result.feature_sensitivities.items(), key=lambda x: x[1], reverse=True
-        )
+        # Signed gradient sensitivities
+        st.markdown("##### Sensibilité locale (∂S / ∂xᵢ)")
+        signed = eval_res.signed_gradients or eval_res.feature_sensitivities
+        sens_items = sorted(signed.items(), key=lambda x: abs(x[1]), reverse=True)
         s_names = [it[0] for it in sens_items]
         s_vals = [it[1] for it in sens_items]
+        s_colors = ["#10B981" if v >= 0 else "#EF4444" for v in s_vals]
 
         fig_sens = go.Figure(
             go.Bar(
                 x=s_vals,
                 y=s_names,
                 orientation="h",
-                marker_color="#6366F1",
-                text=[f"{v:.3f}" for v in s_vals],
+                marker_color=s_colors,
+                text=[f"{v:+.3f}" for v in s_vals],
                 textposition="auto",
+                hovertemplate="<b>%{y}</b><br>∂S/∂x = %{x:+.4f}<extra></extra>",
             )
         )
+        fig_sens.add_vline(x=0, line_color="rgba(148,163,184,0.6)", line_width=1)
         fig_sens.update_layout(
-            margin=dict(l=10, r=10, t=10, b=10),
-            height=260,
-            xaxis_title="Sensibilité (|gradient|)",
+            **PLOT_BASE_LAYOUT,
+            margin=dict(l=10, r=10, t=8, b=30),
+            height=max(210, 34 * len(s_names) + 40),
+            xaxis_title="Gradient ∂S/∂x",
             yaxis=dict(autorange="reversed"),
         )
-        st.plotly_chart(fig_sens, use_container_width=True)
+        st.plotly_chart(fig_sens, width="stretch")
 
-
-# ============================================================================
-# TAB 2: Analyse de Sensibilité & Courbe Per-Action
-# ============================================================================
-
-with tab_curves:
-    st.markdown("### 📈 Analyse de Sensibilité & Courbe de Réponse (Réseaux Per-Action)")
-    st.caption(
-        "Tracez la fonction de score unique S(x) en faisant varier une entrée (ex: delta_fitness, rank, distance aux pairs) "
-        "tout en maintenant les autres entrées aux valeurs réglées dans le Tab 1. "
-        "Permet d'identifier précisément les seuils de décision (passage à zéro) et la non-linéarité apprise par le modèle."
-    )
-
-    sc_c1, sc_c2, sc_c3 = st.columns([2, 1.5, 1.5])
-
-    with sc_c1:
-        target_feat = st.selectbox(
-            "Entrée à Faire Varier (Axe X) :",
-            options=inspector.feature_names,
-            index=0,
-            help="Sélectionnez l'entrée dont vous souhaitez analyser la courbe de réponse.",
-        )
-
-    target_info = inspector.get_feature_info(target_feat)
-
-    with sc_c2:
-        sweep_min = st.number_input(
-            "Borne Inférieure X_min :",
-            value=float(target_info.min_val),
-            step=0.1,
-        )
-    with sc_c3:
-        sweep_max = st.number_input(
-            "Borne Supérieure X_max :",
-            value=float(target_info.max_val),
-            step=0.1,
-        )
-
-    # Compute 1D sensitivity curve
-    curve_res = inspector.compute_sensitivity_curve(
-        target_feature=target_feat,
-        base_features=st.session_state.features_dict,
-        min_val=sweep_min,
-        max_val=sweep_max,
-        num_points=120,
-    )
-
-    # Key Metrics Banner
-    m_c1, m_c2, m_c3, m_c4 = st.columns(4)
-    with m_c1:
-        st.metric("Valeur Courante X", f"{curve_res.current_x:.3f}")
-    with m_c2:
-        st.metric("Score Courant S(X)", f"{curve_res.current_score:+.4f}")
-    with m_c3:
-        st.metric(
-            "Pente Locale dS/dX",
-            f"{curve_res.local_gradient:+.4f}",
-            help="Dérivée numérique au point de fonctionnement actuel.",
-        )
-    with m_c4:
-        crossing_str = (
-            ", ".join(f"{z:.3f}" for z in curve_res.zero_crossings)
-            if curve_res.zero_crossings
-            else "Aucun (Score toujours du même signe)"
-        )
-        st.metric("Seuil(s) de Décision (S=0)", crossing_str)
-
-    # Interactive Plotly Curve
-    fig_curve = go.Figure()
-
-    # Zero score reference line
-    fig_curve.add_hline(
-        y=0,
-        line_dash="dash",
-        line_color="#94A3B8",
-        annotation_text="Seuil de Décision (S=0)",
-        annotation_position="bottom right",
-    )
-
-    # Main response curve
-    fig_curve.add_trace(
-        go.Scatter(
-            x=curve_res.x_values,
-            y=curve_res.scores,
-            mode="lines",
-            name="Score S(X)",
-            line=dict(color="#2563EB", width=3),
-            hovertemplate="<b>%{x:.3f}</b> → Score: <b>%{y:+.4f}</b><extra></extra>",
-        )
-    )
-
-    # Current operating point marker
-    fig_curve.add_trace(
-        go.Scatter(
-            x=[curve_res.current_x],
-            y=[curve_res.current_score],
-            mode="markers",
-            name="Point Actuel (Tab 1)",
-            marker=dict(color="#DC2626", size=12, symbol="diamond"),
-            hovertemplate="Point Actuel: (%{x:.3f}, %{y:+.4f})<extra></extra>",
-        )
-    )
-
-    # Zero crossing vertical markers
-    for z in curve_res.zero_crossings:
-        fig_curve.add_vline(
-            x=z,
-            line_dash="dot",
-            line_color="#10B981",
-            annotation_text=f"Bascule x={z:.3f}",
-            annotation_position="top left",
-        )
-
-    fig_curve.update_layout(
-        title=f"Réponse de la Politique en Fonction de '{target_feat}'",
-        xaxis_title=f"Valeur de l'Entrée : {target_feat}",
-        yaxis_title="Score Unique de l'Action (Logit)",
-        template="plotly_white",
-        hovermode="closest",
-        legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01),
-        margin=dict(l=40, r=40, t=40, b=40),
-        height=450,
-    )
-
-    st.plotly_chart(fig_curve, use_container_width=True)
-
-    # Frozen features note
-    with st.expander("📌 Valeurs Fixes des Autres Entrées (Condition Actuelle)"):
-        st.write(curve_res.frozen_features)
-
-    # Bonus: 2D Interaction Surface / Heatmap
-    with st.expander("🌐 Explorer une Surface d'Interaction 2D (Synergie Entre Deux Features)"):
-        st.markdown(
-            "Analysez comment le modèle combine deux features ensemble (par exemple `delta` et `ranked_delta`, "
-            "ou `delta` et la `distance aux pairs`)."
-        )
-        s2_c1, s2_c2 = st.columns(2)
-        other_feats = [f for f in inspector.feature_names if f != target_feat]
-        default_idx = 0 if other_feats else 0
-        with s2_c1:
-            feat_x = target_feat
-            st.text(f"Axe X : {feat_x}")
-        with s2_c2:
-            feat_y = st.selectbox(
-                "Axe Y :",
-                options=other_feats if other_feats else [target_feat],
-                index=default_idx,
-            )
-
-        if feat_x != feat_y:
-            surf_res = inspector.compute_sensitivity_surface(
-                feat1=feat_x,
-                feat2=feat_y,
-                base_features=st.session_state.features_dict,
-                grid_size=25,
-            )
-
-            fig_surface = go.Figure(
-                data=[
-                    go.Contour(
-                        x=surf_res.grid_x,
-                        y=surf_res.grid_y,
-                        z=surf_res.scores_grid,
-                        colorscale="RdBu",
-                        reversescale=True,
-                        contours=dict(showlabels=True),
-                        colorbar=dict(title="Score"),
+        # Training convergence history if present in checkpoint
+        if inspector.manifest and inspector.manifest.training_history:
+            with st.expander("Courbe d'entraînement d'origine"):
+                hist = inspector.manifest.training_history
+                gens = [h.get("generation", i) for i, h in enumerate(hist)]
+                best_f = [h.get("best_fitness") for h in hist]
+                mean_f = [h.get("gen_mean_fitness") for h in hist]
+                fig_h = go.Figure()
+                if any(v is not None for v in best_f):
+                    fig_h.add_trace(
+                        go.Scatter(
+                            x=gens,
+                            y=best_f,
+                            mode="lines",
+                            name="Meilleure",
+                            line=dict(color="#10B981", width=2.2),
+                        )
                     )
-                ]
-            )
-            # Add current point
-            fig_surface.add_trace(
-                go.Scatter(
-                    x=[surf_res.current_point[0]],
-                    y=[surf_res.current_point[1]],
-                    mode="markers",
-                    name="Point Actuel",
-                    marker=dict(
-                        color="yellow", size=10, symbol="cross", line=dict(color="black", width=2)
-                    ),
+                if any(v is not None for v in mean_f):
+                    fig_h.add_trace(
+                        go.Scatter(
+                            x=gens,
+                            y=mean_f,
+                            mode="lines",
+                            name="Moyenne",
+                            line=dict(color="#2563EB", width=1.6, dash="dot"),
+                        )
+                    )
+                fig_h.update_layout(
+                    **PLOT_BASE_LAYOUT,
+                    height=220,
+                    margin=dict(l=35, r=10, t=10, b=35),
+                    xaxis_title="Génération",
+                    yaxis_title="Fitness",
+                    legend=dict(orientation="h", y=1.12, x=0),
                 )
-            )
-            fig_surface.update_layout(
-                title=f"Surface de score : {feat_x} et {feat_y}",
-                xaxis_title=feat_x,
-                yaxis_title=feat_y,
-                height=450,
-                template="plotly_white",
-            )
-            st.plotly_chart(fig_surface, use_container_width=True)
+                st.plotly_chart(fig_h, width="stretch")
 
 
 # ============================================================================
-# TAB 3: Test en Conditions Réelles (NK Landscape & Trajectoire)
+# Fragment 4: Simulation NK
 # ============================================================================
 
-with tab_real_nk:
-    st.markdown("### 🌐 Test en Conditions Réelles sur Paysage NK")
-    st.caption(
-        "Ce module instancie un vrai problème NK Landscape avec calcul exact de la fitness et de tous les deltas de voisinage. "
-        "Observez le choix du modèle, effectuez des déplacements interactifs (automatiques selon le réseau ou manuels par l'utilisateur) "
-        "et suivez l'évolution de la trajectoire."
-    )
 
-    # Initialize or recreate NKSession if needed
+@st.fragment
+def render_nk_tab() -> None:
     if (
         st.session_state.nk_session is None
         or st.session_state.nk_session.n != nk_n
         or st.session_state.nk_session.k != nk_k
-        or st.session_state.nk_session.n_agents != n_agents
+        or st.session_state.nk_session.interaction_type != nk_topology
+        or st.session_state.nk_session.n_agents != sim_n_agents
         or st.session_state.nk_session.seed != nk_seed
     ):
         st.session_state.nk_session = RealNKSession(
@@ -772,7 +1474,7 @@ with tab_real_nk:
             n=nk_n,
             k=nk_k,
             interaction_type=nk_topology,
-            n_agents=n_agents,
+            n_agents=sim_n_agents,
             seed=nk_seed,
             device=active_device,
         )
@@ -780,177 +1482,190 @@ with tab_real_nk:
     nk_session: RealNKSession = st.session_state.nk_session
     diag = nk_session.evaluate_current_state()
 
-    # Active Agent Selector if Multi-Agent
     active_agent = 0
-    if n_agents > 1:
-        st.markdown("##### 👥 Sélection de l'Agent Actif")
+    if sim_n_agents > 1:
         agent_labels = [
-            f"Agent {i} (Fitness: {diag['agents'][i]['current_fitness']:.4f}, Meilleure: {diag['agents'][i]['best_fitness']:.4f})"
-            for i in range(n_agents)
+            f"Agent {i} · f={diag['agents'][i]['current_fitness']:.4f} (best {diag['agents'][i]['best_fitness']:.4f})"
+            for i in range(sim_n_agents)
         ]
         active_agent = st.selectbox(
-            "Agent à inspecter et déplacer :",
-            options=list(range(n_agents)),
+            "Agent",
+            options=list(range(sim_n_agents)),
             format_func=lambda idx: agent_labels[idx],
-            index=min(st.session_state.selected_agent_idx, n_agents - 1),
+            index=min(st.session_state.selected_agent_idx, sim_n_agents - 1),
+            key="nk_agent_sel",
         )
         st.session_state.selected_agent_idx = active_agent
 
     agent_data = diag["agents"][active_agent]
-
-    # Current Coordinates & Status Display
     cur_fit = agent_data["current_fitness"]
     best_fit = agent_data["best_fitness"]
     chosen_action = agent_data["chosen_action"]
     chosen_delta = agent_data["chosen_delta"]
 
-    st_c1, st_c2, st_c3, st_c4 = st.columns(4)
-    with st_c1:
-        st.metric("Étape (Step)", f"{nk_session.step_count}")
-    with st_c2:
-        st.metric(
-            "Fitness Actuelle f(x)", f"{cur_fit:.4f}", delta=f"{chosen_delta:+.4f} (si choix)"
-        )
-    with st_c3:
-        st.metric("Meilleure Fitness f_best", f"{best_fit:.4f}")
-    with st_c4:
-        if n_agents > 1:
-            st.metric("Diversité du Groupe (Hamming)", f"{diag['diversity']:.2f}")
-        else:
-            st.metric("Stagnation (Sans Progrès)", f"{agent_data['stagnation']}")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Étape", f"{nk_session.step_count}")
+    k2.metric("Fitness f(x)", f"{cur_fit:.4f}", delta=f"{chosen_delta:+.4f}")
+    k3.metric("Meilleure f_best", f"{best_fit:.4f}")
+    if sim_n_agents > 1:
+        k4.metric("Diversité (Hamming)", f"{diag['diversity']:.2f}")
+    else:
+        k4.metric("Stagnation", f"{agent_data['stagnation']}")
 
-    # Bitstring Visualizer & Interactive Bits
-    st.markdown("##### 🧬 Coordonnées Réelles de l'Agent (Bitstring)")
+    # Bitstring display with chosen bit highlighted
     bitstring = agent_data["current_state"]
     bits_html = "".join(
-        f'<span class="bit-badge-1">{b}</span>'
-        if b == 1
-        else f'<span class="bit-badge-0">{b}</span>'
-        for b in bitstring
+        f'<span class="bit-cell {"bit-1" if b == 1 else "bit-0"}{" bit-chosen" if idx == chosen_action else ""}" '
+        f'title="Bit {idx}">{b}</span>'
+        for idx, b in enumerate(bitstring)
     )
-    st.markdown(f'<div style="margin-bottom: 0.8rem;">{bits_html}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="bit-row">{bits_html}</div>', unsafe_allow_html=True)
 
-    # Interactive Move Control Buttons
-    st.markdown("##### 🎮 Déplacements & Transition de Recherche")
-    act_c1, act_c2, act_c3, act_c4 = st.columns([2.5, 2.5, 2.0, 2.0])
-
-    with act_c1:
-        btn_label = f"🚀 Appliquer Choix Réseau (Bit {chosen_action}, Δ={chosen_delta:+.3f})"
-        if st.button(btn_label, use_container_width=True, type="primary"):
+    # Action toolbar
+    a1, a2, a3, a4, a5 = st.columns([2.0, 1.3, 1.2, 1.3, 1.6], vertical_alignment="bottom")
+    with a1:
+        if st.button(
+            f"Appliquer choix (Bit {chosen_action}, Δ={chosen_delta:+.3f})",
+            width="stretch",
+            type="primary",
+            key="nk_step_model",
+        ):
             nk_session.step_model(active_agent)
-            st.rerun()
-
-    with act_c2:
-        manual_bit = st.selectbox(
-            "Bit Manuel à Inverser :",
-            options=list(range(nk_n)),
-            index=chosen_action,
-            key="sel_manual_bit",
-            label_visibility="collapsed",
-        )
-        if st.button(
-            f"👆 Appliquer Déplacement Manuel (Bit {manual_bit})", use_container_width=True
-        ):
-            nk_session.step_manual(manual_bit, active_agent)
-            st.rerun()
-
-    with act_c3:
-        if n_agents > 1:
-            if st.button("🚀 Avancer TOUS les Agents", use_container_width=True):
+            st.rerun(scope="fragment")
+    with a2:
+        if sim_n_agents > 1:
+            if st.button("Avancer tous", width="stretch", key="nk_step_all"):
                 nk_session.step_all_agents_model()
-                st.rerun()
+                st.rerun(scope="fragment")
         else:
-            if st.button("🎲 Redémarrage Aléatoire", use_container_width=True):
-                nk_session.reset()
-                st.rerun()
-
-    with act_c4:
-        if st.button(
-            "📋 Copier vers Sliders (Tab 1)",
-            use_container_width=True,
-            help="Transfère les features exactes de l'action choisie dans les contrôles du Tab 1",
-        ):
+            if st.button("+10 étapes", width="stretch", key="nk_step_10"):
+                for _ in range(10):
+                    nk_session.step_model(active_agent)
+                st.rerun(scope="fragment")
+    with a3:
+        manual_bit = st.number_input(
+            "Bit manuel",
+            min_value=0,
+            max_value=nk_n - 1,
+            value=chosen_action,
+            step=1,
+            key="nk_manual_bit",
+        )
+    with a4:
+        if st.button("Inverser bit", width="stretch", key="nk_apply_manual"):
+            nk_session.step_manual(int(manual_bit), active_agent)
+            st.rerun(scope="fragment")
+    with a5:
+        if st.button("Copier features → Plots", width="stretch", key="nk_copy_feats"):
             extracted = agent_data["candidate_actions"][chosen_action]["features"]
-            st.session_state.features_dict.update(extracted)
-            st.success("✓ Features de l'action transférées dans le Tab 1 !")
+            _sync_feature_widgets(model_key, extracted)
+            st.toast("Features copiées dans l'état de référence.")
 
-    st.markdown("---")
+    # Neighborhood & Trajectory side-by-side
+    g1, g2 = st.columns([1.25, 1.0], gap="medium")
+    with g1:
+        cand_actions = agent_data["candidate_actions"]
+        bits = [ca["bit_index"] for ca in cand_actions]
+        deltas = [ca["delta_fitness"] for ca in cand_actions]
+        logits = [ca["logit"] for ca in cand_actions]
+        probs = [ca["probability"] for ca in cand_actions]
+        bar_colors = [
+            "#10B981" if bit == chosen_action else ("#3B82F6" if d > 0 else "#EF4444")
+            for bit, d in zip(bits, deltas, strict=False)
+        ]
 
-    # Candidate Moves Neighborhood Table & Probabilities
-    st.markdown("#### 🎯 Voisinage des 1-Bit Flips Possibles & Choix de la Politique")
-    cand_actions = agent_data["candidate_actions"]
+        fig_actions = go.Figure(
+            go.Bar(
+                x=[f"{b}" for b in bits],
+                y=logits,
+                marker_color=bar_colors,
+                customdata=list(zip(probs, deltas, strict=False)),
+                hovertemplate=(
+                    "<b>Bit %{x}</b><br>"
+                    "Logit: %{y:+.4f}<br>"
+                    "P: %{customdata[0]:.1%}<br>"
+                    "Δf: %{customdata[1]:+.4f}<extra></extra>"
+                ),
+            )
+        )
+        fig_actions.update_layout(
+            **PLOT_BASE_LAYOUT,
+            title=dict(text=f"Voisinage ({nk_n} voisins · vert = choix)", font=dict(size=13)),
+            xaxis_title="Bit",
+            yaxis_title="Score (logit)",
+            height=330,
+            margin=dict(l=35, r=15, t=35, b=35),
+        )
+        st.plotly_chart(fig_actions, width="stretch")
 
-    bits = [ca["bit_index"] for ca in cand_actions]
-    deltas = [ca["delta_fitness"] for ca in cand_actions]
-    logits = [ca["logit"] for ca in cand_actions]
-    probs = [ca["probability"] for ca in cand_actions]
-    is_impr = [ca["is_improving"] for ca in cand_actions]
+    with g2:
+        history = nk_session.trajectory_history
+        steps = [h["step"] for h in history]
+        fig_traj = go.Figure()
+        if sim_n_agents == 1:
+            fig_traj.add_trace(
+                go.Scatter(
+                    x=steps,
+                    y=[h["fitness"][0] for h in history],
+                    mode="lines+markers",
+                    name="f(x)",
+                    line=dict(color="#2563EB", width=2),
+                    marker=dict(size=4),
+                )
+            )
+            fig_traj.add_trace(
+                go.Scatter(
+                    x=steps,
+                    y=[h["best_fitness"][0] for h in history],
+                    mode="lines",
+                    name="f_best",
+                    line=dict(color="#10B981", width=2, dash="dash"),
+                )
+            )
+        else:
+            for a in range(sim_n_agents):
+                fig_traj.add_trace(
+                    go.Scatter(
+                        x=steps,
+                        y=[h["fitness"][a] for h in history],
+                        mode="lines",
+                        name=f"Agent {a}",
+                        line=dict(color=CURVE_PALETTE[a % len(CURVE_PALETTE)], width=2),
+                    )
+                )
+        fig_traj.update_layout(
+            **PLOT_BASE_LAYOUT,
+            title=dict(text="Trajectoire", font=dict(size=13)),
+            xaxis_title="Étape",
+            yaxis_title="Fitness",
+            height=330,
+            margin=dict(l=35, r=15, t=35, b=35),
+            legend=dict(orientation="h", y=1.12, x=0),
+        )
+        st.plotly_chart(fig_traj, width="stretch")
 
-    # Bar chart of candidate actions
-    bar_colors = [
-        "#10B981" if bit == chosen_action else ("#60A5FA" if d > 0 else "#F87171")
-        for bit, d in zip(bits, deltas, strict=False)
+
+# ============================================================================
+# Main Tabs
+# ============================================================================
+
+tab_2d, tab_3d, tab_ctrl, tab_nk = st.tabs(
+    [
+        "Courbes 2D",
+        "Surface & Courbes 3D",
+        "Contrôle & Attribution",
+        "Simulation NK",
     ]
+)
 
-    fig_actions = go.Figure()
-    fig_actions.add_trace(
-        go.Bar(
-            x=[f"Bit {b}" for b in bits],
-            y=logits,
-            marker_color=bar_colors,
-            text=[f"P={p:.1%}<br>Δ={d:+.3f}" for p, d in zip(probs, deltas, strict=False)],
-            textposition="auto",
-            hovertemplate="<b>Bit %{x}</b><br>Score / Logit: %{y:+.3f}<extra></extra>",
-        )
-    )
-    fig_actions.update_layout(
-        title=f"Scores des {nk_n} voisins (vert = coup choisi)",
-        xaxis_title="Action candidate (bit inversé)",
-        yaxis_title="Score (logit)",
-        template="plotly_white",
-        height=350,
-        margin=dict(l=30, r=30, t=40, b=30),
-    )
-    st.plotly_chart(fig_actions, use_container_width=True)
+with tab_2d:
+    render_curves_2d_tab()
 
-    # Trajectory Plot
-    st.markdown("#### Historique de la trajectoire")
-    history = nk_session.trajectory_history
-    steps = [h["step"] for h in history]
+with tab_3d:
+    render_surface_3d_tab()
 
-    fig_traj = go.Figure()
-    if n_agents == 1:
-        fits = [h["fitness"][0] for h in history]
-        best_fits = [h["best_fitness"][0] for h in history]
-        fig_traj.add_trace(
-            go.Scatter(
-                x=steps,
-                y=fits,
-                mode="lines+markers",
-                name="Fitness f(x)",
-                line=dict(color="#2563EB", width=2),
-            )
-        )
-        fig_traj.add_trace(
-            go.Scatter(
-                x=steps,
-                y=best_fits,
-                mode="lines",
-                name="Meilleure fitness",
-                line=dict(color="#10B981", width=2, dash="dash"),
-            )
-        )
-    else:
-        for a in range(n_agents):
-            a_fits = [h["fitness"][a] for h in history]
-            fig_traj.add_trace(go.Scatter(x=steps, y=a_fits, mode="lines", name=f"Agent {a}"))
+with tab_ctrl:
+    render_control_tab()
 
-    fig_traj.update_layout(
-        title="Évolution de la fitness",
-        xaxis_title="Étape",
-        yaxis_title="Fitness f(x)",
-        template="plotly_white",
-        height=320,
-        margin=dict(l=30, r=30, t=40, b=30),
-    )
-    st.plotly_chart(fig_traj, use_container_width=True)
+with tab_nk:
+    render_nk_tab()

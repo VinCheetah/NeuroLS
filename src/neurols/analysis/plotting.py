@@ -111,27 +111,51 @@ def project_2d_pca(states: np.ndarray) -> np.ndarray:
     return coords
 
 
-def project_2d_mds(states: np.ndarray) -> np.ndarray:
-    """Project binary states (T, N) to 2D using classical MDS on Hamming distances."""
+def _project_2d_mds_with_var(states: np.ndarray) -> tuple[np.ndarray, tuple[float, float]]:
+    """Project binary states (T, N) to 2D via Classical MDS on exact Hamming distances.
+
+    Deduplicates repeated states before eigendecomposition so stagnant/oscillating steps
+    (e.g. 2-cycles at local optima) do not dominate the embedding geometry, then maps
+    all T trajectory steps back to their exact projected coordinates.
+    Returns ``(coords, (var1, var2))`` where ``var1, var2`` are the fractions of positive
+    Hamming-metric variance captured by the first two axes.
+    """
     t = len(states)
     if t < 2:
-        return np.zeros((t, 2))
+        return np.zeros((t, 2)), (0.0, 0.0)
 
     arr = states.astype(np.float64)
-    diff = np.abs(arr[:, None, :] - arr[None, :, :])
+    uniq, inv_idx = np.unique(arr, axis=0, return_inverse=True)
+    u = len(uniq)
+    if u < 2:
+        return np.zeros((t, 2)), (0.0, 0.0)
+
+    # Exact pairwise Hamming distance on {0, 1}^N
+    diff = np.abs(uniq[:, None, :] - uniq[None, :, :])
     d = np.sum(diff, axis=-1)
 
-    h = np.eye(t) - np.ones((t, t)) / t
+    h = np.eye(u) - np.ones((u, u)) / u
     b = -0.5 * (h @ (d**2) @ h)
 
     eigvals, eigvecs = np.linalg.eigh(b)
     idx = np.argsort(eigvals)[::-1]
-    top_vals = np.maximum(eigvals[idx[:2]], 0.0)
+    sorted_vals = eigvals[idx]
+    pos_total = float(np.sum(np.maximum(sorted_vals, 0.0)))
+    top_vals = np.maximum(sorted_vals[:2], 0.0)
     top_vecs = eigvecs[:, idx[:2]]
 
-    coords = top_vecs * np.sqrt(top_vals)
-    if coords.shape[1] < 2:
-        coords = np.hstack([coords, np.zeros((t, 2 - coords.shape[1]))])
+    var1 = float(top_vals[0] / pos_total) if pos_total > 1e-12 and len(top_vals) >= 1 else 0.0
+    var2 = float(top_vals[1] / pos_total) if pos_total > 1e-12 and len(top_vals) >= 2 else 0.0
+
+    uniq_coords = top_vecs * np.sqrt(top_vals)
+    if uniq_coords.shape[1] < 2:
+        uniq_coords = np.hstack([uniq_coords, np.zeros((u, 2 - uniq_coords.shape[1]))])
+    return uniq_coords[inv_idx], (var1, var2)
+
+
+def project_2d_mds(states: np.ndarray) -> np.ndarray:
+    """Project binary states (T, N) to 2D using classical MDS on exact Hamming distances."""
+    coords, _ = _project_2d_mds_with_var(states)
     return coords
 
 
@@ -337,13 +361,12 @@ def _draw_2d_single(
 ) -> tuple[str, tuple[float, float]]:
     """Render single-agent 2D trajectory onto an axis and return (method_label, var_ratios)."""
     method_clean = method.lower().strip()
-    if method_clean == "mds":
-        coords = project_2d_mds(states)
-        method_label = "MDS"
-        var_ratios = (0.0, 0.0)
-    else:
+    if method_clean == "pca":
         coords, var_ratios = _project_2d_pca_with_var(states)
         method_label = "PCA"
+    else:
+        coords, var_ratios = _project_2d_mds_with_var(states)
+        method_label = "Hamming MDS"
 
     t = len(coords)
     if t > 1:
@@ -421,13 +444,12 @@ def _draw_2d_multiagent(
     flat_states = all_states.reshape(m * t, n)
 
     method_clean = method.lower().strip()
-    if method_clean == "mds":
-        flat_coords = project_2d_mds(flat_states)
-        method_label = "MDS"
-        var_ratios = (0.0, 0.0)
-    else:
+    if method_clean == "pca":
         flat_coords, var_ratios = _project_2d_pca_with_var(flat_states)
         method_label = "PCA"
+    else:
+        flat_coords, var_ratios = _project_2d_mds_with_var(flat_states)
+        method_label = "Hamming MDS"
 
     coords = flat_coords.reshape(m, t, 2)
 
@@ -520,7 +542,7 @@ def plot_search_trajectory_2d(
     states: np.ndarray,
     fitness: np.ndarray,
     save_path: str | Path,
-    method: str = "pca",
+    method: str = "mds",
     title: str = "Search trajectory",
 ) -> Path:
     """Plot the 2D projection of visited states (supports (T, N) or (M, T, N))."""
@@ -558,7 +580,7 @@ def plot_multiagent_trajectory_2d(
     trajectory: Trajectory,
     save_path: str | Path,
     n_agents: int | None = None,
-    method: str = "pca",
+    method: str = "mds",
     title: str = "Multi-agent trajectory",
 ) -> Path:
     """Plot all M agents' search trajectories in a shared 2D projection."""
@@ -732,7 +754,7 @@ def plot_exploration_dashboard(
     trajectory: Trajectory,
     save_path: str | Path,
     agent_idx: int = 0,
-    method: str = "pca",
+    method: str = "mds",
     title: str = "Exploration summary",
     n_agents: int | None = None,
 ) -> Path:
@@ -956,7 +978,7 @@ def plot_convergence_curves(
     save_path: str | Path,
     title: str = "Convergence comparison",
 ) -> Path:
-    """Plot mean fitness curves over steps with standard deviation bands."""
+    """Plot anytime group best-so-far fitness curves over steps with ±1 std bands."""
     path = Path(save_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -964,21 +986,37 @@ def plot_convergence_curves(
 
     for i, (name, traj) in enumerate(trajectories.items()):
         color = PALETTE[i % len(PALETTE)]
+        m = traj.get_n_agents()
         if (
             traj.step_history
             and len(traj.step_history) > 0
-            and getattr(traj.step_history[0], "current_fitness", None) is not None
-            and traj.step_history[0].current_fitness.ndim > 0
+            and getattr(traj.step_history[0], "best_fitness", None) is not None
+            and traj.step_history[0].best_fitness.ndim > 0
         ):
-            step_means = np.array([rec.current_fitness.mean().item() for rec in traj.step_history])
-            step_stds = np.array(
-                [
-                    rec.current_fitness.std(unbiased=False).item()
-                    if rec.current_fitness.numel() > 1
-                    else 0.0
-                    for rec in traj.step_history
-                ]
+            step_means_list: list[float] = []
+            step_stds_list: list[float] = []
+            # Include step 0 from initial_fitness
+            init_bf = traj.initial_fitness
+            if m > 1 and init_bf.numel() % m == 0:
+                init_g = init_bf.view(-1, m).max(dim=-1).values
+            else:
+                init_g = init_bf
+            step_means_list.append(float(init_g.mean().item()))
+            step_stds_list.append(
+                float(init_g.std(unbiased=False).item()) if init_g.numel() > 1 else 0.0
             )
+            for rec in traj.step_history:
+                bf = rec.best_fitness
+                if m > 1 and bf.numel() % m == 0:
+                    g_bf = bf.view(-1, m).max(dim=-1).values
+                else:
+                    g_bf = bf
+                step_means_list.append(float(g_bf.mean().item()))
+                step_stds_list.append(
+                    float(g_bf.std(unbiased=False).item()) if g_bf.numel() > 1 else 0.0
+                )
+            step_means = np.array(step_means_list)
+            step_stds = np.array(step_stds_list)
             steps = np.arange(len(step_means))
             ax.plot(
                 steps,
@@ -995,19 +1033,21 @@ def plot_convergence_curves(
                 alpha=0.14,
                 edgecolor="none",
             )
-        elif traj.mean_fitness_history:
-            steps = np.arange(len(traj.mean_fitness_history))
-            ax.plot(
-                steps,
-                traj.mean_fitness_history,
-                label=f"{_short_label(name)} ({traj.mean_fitness_history[-1]:.3f})",
-                color=color,
-                linewidth=2.0,
-            )
+        else:
+            curve = traj.mean_best_fitness_history or traj.mean_fitness_history
+            if curve:
+                steps = np.arange(len(curve))
+                ax.plot(
+                    steps,
+                    curve,
+                    label=f"{_short_label(name)} ({curve[-1]:.3f})",
+                    color=color,
+                    linewidth=2.0,
+                )
 
     ax.set_title(title, fontsize=12, fontweight="bold", pad=10)
     ax.set_xlabel("Step", fontsize=10)
-    ax.set_ylabel("Mean fitness (±1 std)", fontsize=10)
+    ax.set_ylabel("Mean best-so-far fitness (±1 std)", fontsize=10)
     _style_axis(ax)
     ax.legend(fontsize=8.5, loc="lower right", **_LEGEND_KW)
 
@@ -1042,9 +1082,10 @@ def plot_step_trajectories(
         color = PALETTE[i % len(PALETTE)]
         lbl = _short_label(name)
 
-        if traj.best_fitness_history:
-            steps_b = np.arange(len(traj.best_fitness_history))
-            ax_best.plot(steps_b, traj.best_fitness_history, label=lbl, color=color, linewidth=2.0)
+        best_curve = traj.mean_best_fitness_history or traj.best_fitness_history
+        if best_curve:
+            steps_b = np.arange(len(best_curve))
+            ax_best.plot(steps_b, best_curve, label=lbl, color=color, linewidth=2.0)
 
         if traj.mean_fitness_history:
             steps_m = np.arange(len(traj.mean_fitness_history))
@@ -1055,7 +1096,7 @@ def plot_step_trajectories(
             ax_div.plot(steps_d, traj.diversity_history, label=lbl, color=color, linewidth=1.8)
 
     ax_best.set_title(title, fontsize=12, fontweight="bold", pad=8)
-    ax_best.set_ylabel("Best fitness", fontsize=10)
+    ax_best.set_ylabel("Mean best-so-far fitness", fontsize=10)
     _style_axis(ax_best)
     ax_best.legend(fontsize=8, loc="lower right", **_LEGEND_KW)
 

@@ -61,8 +61,8 @@ def _normalize_key(name: str) -> str:
 
 
 def format_strategy_name(name: str, n_agents: int) -> str:
-    """Format strategy name consistently as '{strategy_name}_M{n_agents}'."""
-    clean = re.sub(r"_M\d+$", "", name.strip())
+    """Format strategy name consistently as '{strategy_name}_M{n_agents}' without double underscores."""
+    clean = re.sub(r"_+M\d+$", "", name.strip()).rstrip("_")
     return f"{clean}_M{n_agents}"
 
 
@@ -131,14 +131,19 @@ def resolve_strategy(
     *,
     policy_type: str = "mlp",
     features: str | list[str] | None = None,
+    memory_horizon: int | None = None,
+    problem_dim: int | None = None,
     hidden_layers: tuple[int, ...] = (10, 5),
     n_agents: int = 1,
     max_steps: int = 100,
     seed: SeedType = None,
     checkpoint_dir: str | Path | None = None,
+    workspace: str | Path | None = None,
     device: DeviceType | None = None,
 ) -> BaseStrategy:
-    """Resolve a strategy from a classical name, saved checkpoint, or neural specification."""
+    """Resolve a strategy from a classical name, ModelStore, legacy checkpoint, or neural spec."""
+    from neurols.storage.model_store import ModelStore
+    from neurols.storage.naming import resolve_workspace_root
     from neurols.training.registry import DEFAULT_CHECKPOINT_ROOT, load_model_checkpoint
 
     clean = query.strip()
@@ -147,6 +152,25 @@ def resolve_strategy(
     if is_classical_strategy(clean):
         return create_classical_strategy(clean, max_steps=max_steps, seed=seed)
 
+    # 1. Try centralized ModelStore first
+    store_root = resolve_workspace_root(workspace) / "models"
+    store = ModelStore(store_root)
+    try:
+        strat, _ = store.load(clean, override_n_agents=n_agents, device=device)
+        return strat
+    except FileNotFoundError:
+        pass
+
+    # Also allow passing checkpoint_dir directly if it is a ModelStore directory
+    if checkpoint_dir is not None and Path(checkpoint_dir) != store_root:
+        alt_store = ModelStore(checkpoint_dir)
+        try:
+            strat, _ = alt_store.load(clean, override_n_agents=n_agents, device=device)
+            return strat
+        except FileNotFoundError:
+            pass
+
+    # 2. Fall back to legacy JSON checkpoint registry
     try:
         strat, _ = load_model_checkpoint(
             clean,
@@ -162,6 +186,8 @@ def resolve_strategy(
         return NeuralLocalSearchStrategy(
             policy_type=policy_type,  # type: ignore[arg-type]
             features=features,
+            memory_horizon=memory_horizon,
+            problem_dim=problem_dim,
             n_agents=n_agents,
             hidden_layers=hidden_layers,
             max_steps=max_steps,

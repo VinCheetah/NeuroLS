@@ -68,6 +68,15 @@ FeaturesOption = Annotated[
     ),
 ]
 
+MemoryHorizonOption = Annotated[
+    int | None,
+    typer.Option(
+        "--memory-horizon",
+        help="Horizon H for per-action memory features ('tabu', 'tabu_history'). Defaults to max(1, N // 4).",
+        min=1,
+    ),
+]
+
 NOption = Annotated[
     int,
     typer.Option(
@@ -222,10 +231,19 @@ OutputDirOption = Annotated[
 ]
 
 CheckpointDirOption = Annotated[
-    Path,
+    Path | None,
     typer.Option(
         "--ckpt-dir",
-        help="Root directory for model checkpoints.",
+        help="Legacy checkpoint directory (if set, uses legacy JSON checkpoints instead of workspace/models).",
+    ),
+]
+
+WorkspaceOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--workspace",
+        "-w",
+        help="NeuroLS workspace root directory (default: ./workspace or $NEUROLS_WORKSPACE).",
     ),
 ]
 

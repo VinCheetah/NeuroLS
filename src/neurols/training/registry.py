@@ -127,6 +127,8 @@ def save_model_checkpoint(
         "strategy_type": "neural",
         "policy_type": strategy.policy_type,
         "features": list(strategy.feature_config.features),
+        "memory_horizon": strategy.feature_config.memory_horizon,
+        "problem_dim": strategy.feature_config.problem_dim,
         "hidden_layers": list(strategy.hidden_layers),
         "n_agents": strategy.n_agents,
         "stopping_conditions": stopping_cond,
@@ -218,9 +220,14 @@ def load_model_checkpoint(
     strat_cfg = manifest.strategy_config
 
     n_agents = override_n_agents or int(strat_cfg.get("n_agents", 1))
+    saved_problem_dim = strat_cfg.get("problem_dim")
+    if saved_problem_dim is None and manifest.n > 0:
+        saved_problem_dim = manifest.n
     strategy = NeuralLocalSearchStrategy(
         policy_type=strat_cfg["policy_type"],
         features=strat_cfg.get("features"),
+        memory_horizon=strat_cfg.get("memory_horizon"),
+        problem_dim=saved_problem_dim,
         n_agents=n_agents,
         hidden_layers=tuple(strat_cfg.get("hidden_layers", (10, 5))),
         remix=bool(strat_cfg.get("remix", True)),

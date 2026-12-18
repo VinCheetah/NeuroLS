@@ -130,15 +130,39 @@ neurols benchmark -n 25 -k 3 --preset architectures --steps 100 --restarts 16 --
 neurols benchmark -n 25 -k 3 --preset multiagent --agents 1,4,8 --steps 80 -r 12 --out experiments/multiagent
 ```
 
-### 4. Explorer une stratégie ou un modèle enregistré
+### 4. Gestion centralisée des modèles (`neurols models`)
 ```bash
-neurols models
-neurols explore -M default_experiment:mlp_N20_K3_M1 -n 20 -k 3 --out diagnostics/explore
+# Lister et filtrer les réseaux sauvegardés dans workspace/models/
+neurols models list --policy mlp -n 32 -k 4
+neurols models show <model_id>
+neurols models tag <model_id> --add best
+neurols models rename <model_id> <nouveau_nom>
+neurols models rebuild-index
 ```
 
-### 5. Inspecter et interpréter un modèle
+### 5. Campagnes d'expérimentations, Slurm GPU & Agrégation (`neurols exp`)
 ```bash
+# 1. Créer un fichier YAML de campagne (presets: standard, multiagent, architectures)
+neurols exp init ma_campagne --preset multiagent
+
+# 2. Planifier la grille de jobs et les groupes de comparaison
+neurols exp plan ma_campagne.yaml
+
+# 3. Générer (et soumettre) les scripts Slurm sbatch --array (1 GPU/job)
+neurols exp slurm ma_campagne --submit
+
+# 4. Suivre l'avancement ou relancer uniquement les jobs en échec/en attente
+neurols exp status ma_campagne
+neurols exp slurm ma_campagne --only-pending --submit
+
+# 5. Réunir et comparer les résultats comparables (CSV, JSON, Wilcoxon, plots, Markdown & LaTeX)
+neurols exp collect ma_campagne
+```
+
+### 6. Explorer et interpréter un modèle
+```bash
+neurols explore -M <model_id> -n 32 -k 4
 neurols features
 neurols interpret --cli --policy-type linear -f @basic -n 12 -k 2
-neurols interpret -M default_experiment:mlp_N20_K3_M1
+neurols interpret -M <model_id>
 ```

@@ -146,10 +146,15 @@ class FeatureDescriptor:
     formula: str
     is_multi_agent: bool
     dim_fn: Callable[[int], int]
+    uses_memory_horizon: bool = False
 
-    def get_dimension(self, n_agents: int) -> int:
+    def get_dimension(self, n_agents: int, memory_horizon: int | None = None) -> int:
         if self.is_multi_agent and n_agents <= 1:
             return 0
+        if self.uses_memory_horizon and self.name == "tabu_history":
+            if memory_horizon is not None:
+                return max(1, int(memory_horizon))
+            return 1
         return self.dim_fn(n_agents)
 
 
@@ -218,6 +223,32 @@ FEATURE_REGISTRY: dict[str, FeatureDescriptor] = {
         formula="x_i[j]",
         is_multi_agent=False,
         dim_fn=lambda m: 1,
+    ),
+    "random": FeatureDescriptor(
+        name="random",
+        category="action",
+        description="Independent uniform random noise u ~ U(0, 1) per candidate bit j",
+        formula="U(0, 1)",
+        is_multi_agent=False,
+        dim_fn=lambda m: 1,
+    ),
+    "tabu": FeatureDescriptor(
+        name="tabu",
+        category="action",
+        description="Tabu-style recency score in [0, 1] since last flip of bit j over horizon H (default N/4)",
+        formula="max(0, 1 - (steps_since_flip(j) - 1) / H)",
+        is_multi_agent=False,
+        dim_fn=lambda m: 1,
+        uses_memory_horizon=True,
+    ),
+    "tabu_history": FeatureDescriptor(
+        name="tabu_history",
+        category="action",
+        description="Binary indicator vector of the last H chosen bit flips (1 if action t-1-k == j else 0, default H=N/4)",
+        formula="[1(a_{t-1-k} == j) for k in 0..H-1]",
+        is_multi_agent=False,
+        dim_fn=lambda m: 1,
+        uses_memory_horizon=True,
     ),
     # --- Agent / Group-Level Features ---
     "current_fitness": FeatureDescriptor(
@@ -324,6 +355,9 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "peers_mean_locus",
         "best_locus",
         "current_locus",
+        "random",
+        "tabu",
+        "tabu_history",
     ],
     "scores": ["current_fitness", "delta_mean_score", "peer_delta_scores", "normalized_rank"],
     "distances": ["dist_group_barycentre", "dist_others_barycentre", "peer_distances"],
@@ -361,7 +395,13 @@ def is_constant_over_actions(channel_name: str) -> bool:
     so in a purely linear policy (z_j = w^T x_j) they cancel out in argmax / softmax.
     """
     base_name = channel_name
-    for prefix in ("peer_deltas", "peer_distances", "peer_scores", "peer_delta_scores"):
+    for prefix in (
+        "peer_deltas",
+        "peer_distances",
+        "peer_scores",
+        "peer_delta_scores",
+        "tabu_history",
+    ):
         if channel_name.startswith(f"{prefix}_"):
             base_name = prefix
             break
@@ -431,11 +471,33 @@ class FeatureConfig:
     """Configures which feature channels are extracted for neural policies."""
 
     features: list[str] = field(default_factory=lambda: list(FEATURE_GROUPS["default"]))
+    memory_horizon: int | None = None
+    problem_dim: int | None = None
 
     @classmethod
-    def from_specs(cls, spec: str | list[str] | None = None) -> FeatureConfig:
+    def from_specs(
+        cls,
+        spec: str | list[str] | None = None,
+        memory_horizon: int | None = None,
+        problem_dim: int | None = None,
+    ) -> FeatureConfig:
         """Create FeatureConfig by parsing a user-defined feature string or keyword list."""
-        return cls(features=resolve_feature_names(spec))
+        if memory_horizon is not None and memory_horizon < 1:
+            raise ValueError(f"memory_horizon must be >= 1, got {memory_horizon}")
+        return cls(
+            features=resolve_feature_names(spec),
+            memory_horizon=memory_horizon,
+            problem_dim=problem_dim,
+        )
+
+    def resolve_memory_horizon(self, problem_dim: int | None = None) -> int:
+        """Return effective memory horizon H (explicit memory_horizon, else max(1, N // 4))."""
+        if self.memory_horizon is not None:
+            return max(1, int(self.memory_horizon))
+        effective_n = problem_dim if problem_dim is not None else self.problem_dim
+        if effective_n is not None:
+            return max(1, int(effective_n) // 4)
+        return 1
 
     @property
     def uses_group_information(self) -> bool:
@@ -444,14 +506,25 @@ class FeatureConfig:
             FEATURE_REGISTRY[f].is_multi_agent for f in self.features if f in FEATURE_REGISTRY
         )
 
+    @property
+    def uses_random(self) -> bool:
+        """Whether any configured feature requires stochastic sampling."""
+        return "random" in self.features
+
+    @property
+    def uses_memory(self) -> bool:
+        """Whether any configured feature requires per-action flip memory."""
+        return any(f in ("tabu", "tabu_history") for f in self.features)
+
     def get_feature_names(self, n_agents: int = 1) -> list[str]:
         """Ordered list of expanded feature channel names given agent count."""
         names: list[str] = []
+        horizon = self.resolve_memory_horizon()
         for feat in self.features:
             desc = FEATURE_REGISTRY.get(feat)
             if desc is None:
                 continue
-            dim = desc.get_dimension(n_agents)
+            dim = desc.get_dimension(n_agents, memory_horizon=horizon)
             if dim == 0:
                 continue
             if dim == 1:
@@ -484,11 +557,16 @@ class FeatureExtractor:
         step: int,
         max_steps: int,
         stagnation_counter: torch.Tensor,
+        last_flip_step: torch.Tensor | None = None,
+        action_history: torch.Tensor | None = None,
+        random_values: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Extract structured feature tensor of shape (B, N, F)."""
         B, N = deltas.shape
         device = deltas.device
         M = self.n_agents
+        configured_horizon = self.config.resolve_memory_horizon()
         sharing_enabled = (
             M > 1
             and group_ctx is not None
@@ -506,7 +584,7 @@ class FeatureExtractor:
             if desc is None:
                 continue
 
-            dim = desc.get_dimension(M)
+            dim = desc.get_dimension(M, memory_horizon=configured_horizon)
             if dim == 0:
                 continue
 
@@ -579,6 +657,51 @@ class FeatureExtractor:
 
             elif feat == "current_locus":
                 feature_tensors.append(states.float().unsqueeze(-1))
+
+            elif feat == "random":
+                if random_values is not None:
+                    feature_tensors.append(random_values.unsqueeze(-1).float())
+                else:
+                    rand_vals = torch.rand(
+                        (B, N, 1),
+                        generator=generator,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    feature_tensors.append(rand_vals)
+
+            elif feat == "tabu":
+                if last_flip_step is None:
+                    feature_tensors.append(
+                        torch.zeros((B, N, 1), device=device, dtype=torch.float32)
+                    )
+                else:
+                    horizon = float(self.config.resolve_memory_horizon(problem_dim=N))
+                    has_flipped = last_flip_step >= 0
+                    steps_since = (step - last_flip_step).clamp_min(1).float()
+                    recency = (1.0 - (steps_since - 1.0) / horizon).clamp(0.0, 1.0)
+                    tabu_score = torch.where(has_flipped, recency, torch.zeros_like(recency))
+                    feature_tensors.append(tabu_score.unsqueeze(-1))
+
+            elif feat == "tabu_history":
+                if action_history is None:
+                    feature_tensors.append(
+                        torch.zeros((B, N, dim), device=device, dtype=torch.float32)
+                    )
+                else:
+                    if action_history.shape[1] >= dim:
+                        hist = action_history[:, :dim]
+                    else:
+                        pad = torch.full(
+                            (B, dim - action_history.shape[1]),
+                            -1,
+                            dtype=action_history.dtype,
+                            device=device,
+                        )
+                        hist = torch.cat([action_history, pad], dim=1)
+                    bit_indices = torch.arange(N, device=device, dtype=hist.dtype).view(1, N, 1)
+                    hist_indicator = (hist.unsqueeze(1) == bit_indices).float()
+                    feature_tensors.append(hist_indicator)
 
             elif feat == "current_fitness":
                 feature_tensors.append(

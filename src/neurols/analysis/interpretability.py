@@ -61,6 +61,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
         "peer_distances",
         "peer_scores",
         "peer_delta_scores",
+        "tabu_history",
     ):
         if channel_name.startswith(f"{prefix}_"):
             base_name = prefix
@@ -130,7 +131,7 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
             is_binary=False,
             is_discrete=False,
         )
-    elif canonical in ("current_locus", "best_locus"):
+    elif canonical in ("current_locus", "best_locus", "tabu_history"):
         return FeatureInspectionInfo(
             name=channel_name,
             canonical_name=canonical,
@@ -143,6 +144,20 @@ def get_feature_metadata(channel_name: str, n_agents: int = 1) -> FeatureInspect
             step_val=1.0,
             is_binary=True,
             is_discrete=True,
+        )
+    elif canonical in ("random", "tabu"):
+        return FeatureInspectionInfo(
+            name=channel_name,
+            canonical_name=canonical,
+            category=category,
+            description=description,
+            formula=formula,
+            default_val=0.5 if canonical == "random" else 0.0,
+            min_val=0.0,
+            max_val=1.0,
+            step_val=0.05,
+            is_binary=False,
+            is_discrete=False,
         )
     elif canonical in ("group_mean_locus", "peers_mean_locus"):
         return FeatureInspectionInfo(

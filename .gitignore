@@ -34,4 +34,5 @@ venv.bak/
 experiments/
 checkpoints/
 diagnostics/
+workspace/
 *.png

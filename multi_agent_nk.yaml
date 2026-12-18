@@ -1,0 +1,67 @@
+# NeuroLS Experiment Campaign Specification
+# Plan:    neurols exp plan <this_file.yaml>
+# Slurm:   neurols exp slurm <campaign_dir> --submit
+# Collect: neurols exp collect <campaign_dir>
+
+name: multi_agent_nk
+description: NeuroLS experiment campaign (standard preset)
+workspace: workspace
+problems:
+- n: 32
+  k: 4
+  topology: random
+  n_instances: 5
+budgets:
+- steps: 100
+- steps: 250
+agent_counts:
+- 1
+- 3
+sharing_modes:
+- true
+restarts: 20
+seeds:
+- 42
+- 43
+- 44
+training:
+  enabled: true
+  generations: 25
+  popsize: 12
+  eval_restarts: 8
+  eval_steps: 40
+  sigma0: 0.5
+  save_models: true
+strategies:
+- name: HillClimber
+  type: classical
+- name: TabuSearch
+  type: classical
+- name: MLP_Basic
+  type: neural
+  policy_type: mlp
+  hidden_layers:
+  - 10
+  - 5
+  features: '@basic'
+- name: MLP_Peer
+  type: neural
+  policy_type: mlp
+  hidden_layers:
+  - 10
+  - 5
+  features: '@basic,peer_deltas'
+slurm:
+  partition: gpu
+  account: null
+  qos: null
+  gres: gpu:1
+  cpus_per_task: 4
+  mem: 16G
+  time: 02:00:00
+  max_concurrent: 16
+  modules: []
+  env_activate: null
+  use_uv: true
+  device: cuda
+  extra_sbatch: []

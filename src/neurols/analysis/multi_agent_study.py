@@ -54,6 +54,8 @@ class ModelSpec:
     features: str | list[str] | None = None
     hidden_layers: tuple[int, ...] = (5, 5, 5)
     n_agents: int = 1
+    memory_horizon: int | None = None
+    problem_dim: int | None = None
     description: str = ""
 
     def to_strategy(
@@ -62,6 +64,7 @@ class ModelSpec:
         steps: int = 100,
         seed: int | None = None,
         device: DeviceType | None = None,
+        problem_dim: int | None = None,
     ) -> BaseStrategy:
         """Instantiate a runnable BaseStrategy from this ModelSpec."""
         agents = max(self.n_agents, n_agents)
@@ -73,7 +76,12 @@ class ModelSpec:
                 display_name=self.name,
             )
 
-        feat_cfg = FeatureConfig.from_specs(self.features)
+        effective_dim = problem_dim if problem_dim is not None else self.problem_dim
+        feat_cfg = FeatureConfig.from_specs(
+            self.features,
+            memory_horizon=self.memory_horizon,
+            problem_dim=effective_dim,
+        )
         return NeuralLocalSearchStrategy(
             name=self.name,
             policy_type=self.policy_type,  # type: ignore[arg-type]
@@ -135,6 +143,13 @@ class ModelSpec:
             hidden_raw = params.get("hidden", params.get("hidden_layers", "10,5"))
             hidden_layers = parse_hidden_layers(hidden_raw) or (10, 5)
             features_str = ",".join(features_list) if features_list else None
+            horizon_raw = params.get("memory_horizon", params.get("horizon"))
+            memory_horizon: int | None = None
+            if horizon_raw is not None:
+                try:
+                    memory_horizon = max(1, int(horizon_raw))
+                except ValueError:
+                    memory_horizon = None
             return cls(
                 name=name,
                 model_type="neural",
@@ -142,6 +157,7 @@ class ModelSpec:
                 features=features_str,
                 hidden_layers=hidden_layers,
                 n_agents=model_agents,
+                memory_horizon=memory_horizon,
                 description=params.get("description", f"{policy_type} neural policy"),
             )
 
@@ -480,7 +496,11 @@ class MultiAgentStudy:
                 pass
 
         group_cfg = GroupConfig(n_agents=n_agents, share_info=share_info)
-        feat_cfg = FeatureConfig.from_specs(spec.features)
+        feat_cfg = FeatureConfig.from_specs(
+            spec.features,
+            memory_horizon=spec.memory_horizon,
+            problem_dim=spec.problem_dim or self.train_problem.dimension,
+        )
 
         strategy = NeuralLocalSearchStrategy(
             name=f"{spec.name}_M{n_agents}",
